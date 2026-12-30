@@ -9,17 +9,45 @@ use eframe::egui::{
 };
 use velvetamp_audio::{RodioBackend, extract_cover_art, read_track_from_path};
 use velvetamp_core::{
-    EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlaybackState, PlayerCommand, PlayerController,
-    PlayerSnapshot, PlaylistSortKey, RepeatMode, SUPPORTED_EXTENSIONS, SessionState, TrackId,
-    format_duration, format_file_size, is_m3u_path, is_supported_audio_path, load_m3u_file,
-    save_m3u_file, scan_audio_directory,
+    EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, LibraryTrack, LibraryView, MusicLibrary,
+    PlaybackState, PlayerCommand, PlayerController, PlayerSnapshot, PlaylistSortKey, RepeatMode,
+    SUPPORTED_EXTENSIONS, SessionState, Track, TrackId, format_duration, format_file_size,
+    is_m3u_path, is_supported_audio_path, load_m3u_file, save_m3u_file, scan_audio_directory,
 };
 
 use crate::theme::{ThemeId, ThemePalette, apply_theme};
 use crate::visualizer::{VisualizerMode, draw_visualizer};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MainTab {
+    #[default]
+    Playlist,
+    Library,
+}
+
+impl MainTab {
+    fn id_str(self) -> &'static str {
+        match self {
+            Self::Playlist => "playlist",
+            Self::Library => "library",
+        }
+    }
+
+    fn from_id_str(s: &str) -> Self {
+        match s {
+            "library" => Self::Library,
+            _ => Self::Playlist,
+        }
+    }
+}
+
 pub struct VelvetAmpApp {
     controller: PlayerController<RodioBackend>,
+    library: MusicLibrary,
+    active_tab: MainTab,
+    library_view: LibraryView,
+    selected_library_group: Option<String>,
+    library_search_query: String,
     search_query: String,
     favorites_only: bool,
     seeking_secs: Option<f64>,
@@ -33,6 +61,7 @@ pub struct VelvetAmpApp {
     inspector_track_idx: Option<usize>,
     status_toast: Option<String>,
     last_window_title: String,
+    last_played_track_id: Option<TrackId>,
     cover_cache_track_id: Option<TrackId>,
     cover_texture: Option<TextureHandle>,
     focus_search_next_frame: bool,
@@ -47,9 +76,15 @@ impl VelvetAmpApp {
         let mut visualizer_mode = VisualizerMode::Spectrum;
         let mut show_remaining_time = false;
         let mut compact_mode = false;
+        let mut active_tab = MainTab::Playlist;
+        let mut library_view = LibraryView::ByArtist;
         let mut restored_favorites: HashSet<PathBuf> = HashSet::new();
         let mut restored_paths: Vec<PathBuf> = Vec::new();
         let mut restored_index: Option<usize> = None;
+
+        let library = MusicLibrary::default_path()
+            .and_then(|p| MusicLibrary::load_from_path(&p).ok())
+            .unwrap_or_default();
 
         if let Some(path) = SessionState::default_path()
             && let Ok(session) = SessionState::load_from_path(&path)
@@ -68,6 +103,8 @@ impl VelvetAmpApp {
             visualizer_mode = VisualizerMode::from_id_str(&session.visualizer_mode);
             show_remaining_time = session.show_remaining_time;
             compact_mode = session.compact_mode;
+            active_tab = MainTab::from_id_str(&session.active_tab);
+            library_view = session.library_view;
             restored_favorites = session.favorite_paths.into_iter().collect();
             restored_paths = session.playlist_paths;
             restored_index = session.current_index;
@@ -75,6 +112,11 @@ impl VelvetAmpApp {
 
         let mut app = Self {
             controller,
+            library,
+            active_tab,
+            library_view,
+            selected_library_group: None,
+            library_search_query: String::new(),
             search_query: String::new(),
             favorites_only: false,
             seeking_secs: None,
@@ -88,6 +130,7 @@ impl VelvetAmpApp {
             inspector_track_idx: None,
             status_toast: None,
             last_window_title: String::from("VelvetAmp"),
+            last_played_track_id: None,
             cover_cache_track_id: None,
             cover_texture: None,
             focus_search_next_frame: false,
@@ -97,13 +140,23 @@ impl VelvetAmpApp {
             app.ingest_paths(&initial_paths, true);
         } else if !restored_paths.is_empty() {
             let existing: Vec<PathBuf> = restored_paths.into_iter().filter(|p| p.exists()).collect();
-            app.ingest_paths(&existing, false);
-            for idx in 0..app.controller.playlist().len() {
-                if let Some(track) = app.controller.playlist_mut().get_mut(idx)
-                    && restored_favorites.contains(&track.path)
+            // Restore tracks from the persistent library cache instantly when available.
+            let mut restored_tracks = Vec::with_capacity(existing.len());
+            for p in existing {
+                let mut track = if let Some(lib_track) =
+                    app.library.tracks.iter().find(|t| t.path == p)
                 {
+                    lib_track.to_track()
+                } else {
+                    read_track_from_path(&p)
+                };
+                if restored_favorites.contains(&track.path) || app.library.is_favorite(&track.path) {
                     track.favorite = true;
                 }
+                restored_tracks.push(track);
+            }
+            if !restored_tracks.is_empty() {
+                app.controller.add_tracks(restored_tracks);
             }
             if let Some(idx) = restored_index
                 && idx < app.controller.playlist().len()
@@ -115,7 +168,14 @@ impl VelvetAmpApp {
         app
     }
 
+    fn save_library(&self) {
+        if let Some(path) = MusicLibrary::default_path() {
+            let _ = self.library.save_to_path(&path);
+        }
+    }
+
     fn save_session(&self) {
+        self.save_library();
         let Some(path) = SessionState::default_path() else {
             return;
         };
@@ -129,6 +189,8 @@ impl VelvetAmpApp {
             visualizer_mode: self.visualizer_mode.id_str().to_string(),
             show_remaining_time: self.show_remaining_time,
             compact_mode: self.compact_mode,
+            active_tab: self.active_tab.id_str().to_string(),
+            library_view: self.library_view,
             playlist_paths: self
                 .controller
                 .playlist()
@@ -155,6 +217,7 @@ impl VelvetAmpApp {
 
         for path in paths {
             if path.is_dir() {
+                self.library.add_watched_folder(path.clone());
                 if let Ok(files) = scan_audio_directory(path) {
                     for file in files {
                         loaded_tracks.push(read_track_from_path(&file));
@@ -177,10 +240,103 @@ impl VelvetAmpApp {
             return;
         }
 
+        // Sync favorites from library and persist newly ingested tracks into the library.
+        for track in &mut loaded_tracks {
+            if self.library.is_favorite(&track.path) {
+                track.favorite = true;
+            }
+        }
+        self.library.upsert_tracks(loaded_tracks.iter());
+        self.save_library();
+
         self.controller.add_tracks(loaded_tracks);
         if autoplay_if_idle && was_empty {
             let _ = self.controller.execute(PlayerCommand::PlayIndex(0));
         }
+    }
+
+    fn add_library_folder_dialog(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Add Music Folder to Persistent Library")
+            .pick_folder()
+        {
+            self.library.add_watched_folder(folder.clone());
+            let mut scanned = Vec::new();
+            if let Ok(files) = scan_audio_directory(&folder) {
+                for file in files {
+                    scanned.push(read_track_from_path(&file));
+                }
+            }
+            let added = self.library.upsert_tracks(scanned.iter());
+            self.save_library();
+            self.status_toast = Some(format!(
+                "Library updated: {} track(s) scanned ({added} new).",
+                scanned.len()
+            ));
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.open_folder_dialog();
+        }
+    }
+
+    fn rescan_library_folders(&mut self) {
+        let folders = self.library.watched_folders.clone();
+        let mut scanned = Vec::new();
+        for folder in &folders {
+            if folder.is_dir()
+                && let Ok(files) = scan_audio_directory(folder)
+            {
+                for file in files {
+                    scanned.push(read_track_from_path(&file));
+                }
+            }
+        }
+        let added = self.library.upsert_tracks(scanned.iter());
+        let removed = self.library.prune_missing();
+        self.save_library();
+        self.status_toast = Some(format!(
+            "Library synced: {} total ({added} added, {removed} removed).",
+            self.library.len()
+        ));
+    }
+
+    fn play_library_tracks(&mut self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.controller.clear_playlist();
+        self.controller.add_tracks(tracks);
+        let _ = self.controller.execute(PlayerCommand::PlayIndex(0));
+    }
+
+    fn enqueue_library_tracks(&mut self, tracks: Vec<Track>, queue_next: bool) {
+        if tracks.is_empty() {
+            return;
+        }
+        let start_idx = self.controller.playlist().len();
+        let count = tracks.len();
+        self.controller.add_tracks(tracks);
+        if queue_next {
+            for offset in 0..count {
+                let _ = self
+                    .controller
+                    .execute(PlayerCommand::EnqueueNext(start_idx + offset));
+            }
+        }
+    }
+
+    fn sync_favorite_by_path(&mut self, path: &Path, fav: bool) {
+        self.library.set_favorite(path, fav);
+        for idx in 0..self.controller.playlist().len() {
+            if let Some(t) = self.controller.playlist_mut().get_mut(idx)
+                && t.path == path
+            {
+                t.favorite = fav;
+            }
+        }
+        self.save_library();
     }
 
     #[cfg(not(target_os = "android"))]
@@ -396,6 +552,12 @@ impl VelvetAmpApp {
             }
             if i.key_pressed(Key::F) {
                 self.focus_search_next_frame = true;
+            }
+            if i.key_pressed(Key::L) {
+                self.active_tab = match self.active_tab {
+                    MainTab::Playlist => MainTab::Library,
+                    MainTab::Library => MainTab::Playlist,
+                };
             }
             if i.key_pressed(Key::I) {
                 if self.inspector_track_idx.is_some() {
@@ -1432,12 +1594,346 @@ impl VelvetAmpApp {
                 }
                 if let Some(idx) = favorite_clicked {
                     let _ = self.controller.execute(PlayerCommand::ToggleFavorite(idx));
+                    if let Some(t) = self.controller.playlist().get(idx) {
+                        let path = t.path.clone();
+                        let fav = t.favorite;
+                        self.library.set_favorite(&path, fav);
+                        self.save_library();
+                    }
                 }
                 if let Some(idx) = queue_clicked {
                     let _ = self.controller.execute(PlayerCommand::EnqueueNext(idx));
                 }
                 if let Some(idx) = inspect_clicked {
                     self.inspector_track_idx = Some(idx);
+                }
+            });
+    }
+
+    fn render_library(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        // Library toolbar: folder management, rescan, search, stats
+        ui.horizontal(|ui| {
+            if ui
+                .button("+ Music Folder")
+                .on_hover_text("Add a folder to your persistent Music Library")
+                .clicked()
+            {
+                self.add_library_folder_dialog();
+            }
+
+            if ui
+                .add_enabled(!self.library.watched_folders.is_empty(), Button::new("↻ Rescan"))
+                .on_hover_text("Rescan watched folders and remove missing files")
+                .clicked()
+            {
+                self.rescan_library_folders();
+            }
+
+            let folder_count = self.library.watched_folders.len();
+            ui.menu_button(format!("Folders ({folder_count})"), |ui| {
+                if self.library.watched_folders.is_empty() {
+                    ui.label(
+                        RichText::new("No watched folders yet.")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                } else {
+                    let mut remove_folder: Option<PathBuf> = None;
+                    for folder in &self.library.watched_folders {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(folder.to_string_lossy()).size(11.5));
+                            if ui.small_button("✕").clicked() {
+                                remove_folder = Some(folder.clone());
+                            }
+                        });
+                    }
+                    if let Some(f) = remove_folder {
+                        self.library.remove_watched_folder(&f);
+                        self.save_library();
+                    }
+                }
+            });
+
+            ui.separator();
+
+            let search_resp = ui.add(
+                TextEdit::singleline(&mut self.library_search_query)
+                    .hint_text("Search artists, albums, tracks (F)...")
+                    .desired_width(210.0),
+            );
+            if self.focus_search_next_frame {
+                search_resp.request_focus();
+                self.focus_search_next_frame = false;
+            }
+            if !self.library_search_query.is_empty() && ui.small_button("✕").clicked() {
+                self.library_search_query.clear();
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let count = self.library.len();
+                let total = format_duration(self.library.total_duration());
+                ui.label(
+                    RichText::new(format!(
+                        "{count} {}  •  {total}",
+                        if count == 1 { "track" } else { "tracks" }
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Organization view pills: All | Artists | Albums | Genres | Years | Favorites | Most Played | Recent
+        ui.horizontal_wrapped(|ui| {
+            for &view in LibraryView::ALL {
+                let selected = self.library_view == view;
+                let fill = if selected {
+                    p.accent_primary
+                } else {
+                    p.bg_elevated
+                };
+                if ui
+                    .add(
+                        Button::new(RichText::new(view.label()).size(11.5).color(if selected {
+                            Color32::WHITE
+                        } else {
+                            p.text_primary
+                        }))
+                        .fill(fill)
+                        .min_size(vec2(0.0, 22.0)),
+                    )
+                    .clicked()
+                    && self.library_view != view
+                {
+                    self.library_view = view;
+                    self.selected_library_group = None;
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Library body
+        Frame::new()
+            .fill(p.bg_surface)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                if self.library.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Your persistent Music Library is empty.\nClick \"+ Music Folder\" or drag and drop folders onto VelvetAmp to build your library.",
+                            )
+                            .color(p.text_muted)
+                            .size(13.5),
+                        );
+                    });
+                    return;
+                }
+
+                let mut play_batch: Option<Vec<Track>> = None;
+                let mut add_batch: Option<(Vec<Track>, bool)> = None;
+                let mut toggle_fav_path: Option<(PathBuf, bool)> = None;
+
+                if self.library_view.is_grouped() {
+                    let groups = self
+                        .library
+                        .groups(self.library_view, &self.library_search_query);
+
+                    if groups.is_empty() {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("No artists, albums, or tracks match your search.")
+                                    .color(p.text_muted)
+                                    .size(13.5),
+                            );
+                        });
+                        return;
+                    }
+
+                    // Ensure a valid group is selected by default
+                    if self.selected_library_group.as_deref().is_none_or(|sel| {
+                        !groups.iter().any(|g| g.key.eq_ignore_ascii_case(sel))
+                    }) {
+                        self.selected_library_group = groups.first().map(|g| g.key.clone());
+                    }
+
+                    let selected_key = self.selected_library_group.clone();
+                    let active_tracks: Vec<LibraryTrack> = self
+                        .library
+                        .query_tracks(
+                            self.library_view,
+                            selected_key.as_deref(),
+                            &self.library_search_query,
+                        )
+                        .into_iter()
+                        .cloned()
+                        .collect();
+
+                    ui.columns(2, |cols| {
+                        // Left pane: Artists / Albums / Genres / Years list
+                        cols[0].vertical(|ui| {
+                            ScrollArea::vertical()
+                                .id_salt("velvetamp_lib_groups")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (i, group) in groups.iter().enumerate() {
+                                        let is_sel = selected_key
+                                            .as_deref()
+                                            .is_some_and(|s| s.eq_ignore_ascii_case(&group.key));
+                                        let bg = if is_sel {
+                                            p.bg_row_active
+                                        } else if i % 2 == 0 {
+                                            p.bg_surface
+                                        } else {
+                                            p.bg_row_alt
+                                        };
+
+                                        let resp = Frame::new()
+                                            .fill(bg)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(10, 6))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&group.key)
+                                                                    .strong()
+                                                                    .size(13.0)
+                                                                    .color(if is_sel {
+                                                                        p.accent_secondary
+                                                                    } else {
+                                                                        p.text_primary
+                                                                    }),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        let sub = group
+                                                            .subtitle
+                                                            .as_deref()
+                                                            .unwrap_or("");
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{sub}  •  {} tracks  •  {}",
+                                                                group.track_count,
+                                                                format_duration(
+                                                                    group.total_duration
+                                                                )
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(p.text_muted),
+                                                        );
+                                                    });
+
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button("+")
+                                                                .on_hover_text(
+                                                                    "Add all to Playlist",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                let batch: Vec<Track> = self
+                                                                    .library
+                                                                    .query_tracks(
+                                                                        self.library_view,
+                                                                        Some(&group.key),
+                                                                        &self.library_search_query,
+                                                                    )
+                                                                    .into_iter()
+                                                                    .map(LibraryTrack::to_track)
+                                                                    .collect();
+                                                                add_batch = Some((batch, false));
+                                                            }
+                                                            if ui
+                                                                .small_button("▶")
+                                                                .on_hover_text("Play all")
+                                                                .clicked()
+                                                            {
+                                                                let batch: Vec<Track> = self
+                                                                    .library
+                                                                    .query_tracks(
+                                                                        self.library_view,
+                                                                        Some(&group.key),
+                                                                        &self.library_search_query,
+                                                                    )
+                                                                    .into_iter()
+                                                                    .map(LibraryTrack::to_track)
+                                                                    .collect();
+                                                                play_batch = Some(batch);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+
+                                        if resp.response.interact(Sense::click()).clicked() {
+                                            self.selected_library_group = Some(group.key.clone());
+                                        }
+                                    }
+                                });
+                        });
+
+                        // Right pane: Tracks inside selected group
+                        cols[1].vertical(|ui| {
+                            if let Some(title) = selected_key.as_deref() {
+                                render_library_track_pane(
+                                    ui,
+                                    title,
+                                    &active_tracks,
+                                    p,
+                                    &mut play_batch,
+                                    &mut add_batch,
+                                    &mut toggle_fav_path,
+                                );
+                            }
+                        });
+                    });
+                } else {
+                    let tracks: Vec<LibraryTrack> = self
+                        .library
+                        .query_tracks(self.library_view, None, &self.library_search_query)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+
+                    if tracks.is_empty() {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("No tracks in this view yet.")
+                                    .color(p.text_muted)
+                                    .size(13.5),
+                            );
+                        });
+                        return;
+                    }
+
+                    render_library_track_pane(
+                        ui,
+                        self.library_view.label(),
+                        &tracks,
+                        p,
+                        &mut play_batch,
+                        &mut add_batch,
+                        &mut toggle_fav_path,
+                    );
+                }
+
+                if let Some(batch) = play_batch {
+                    self.play_library_tracks(batch);
+                }
+                if let Some((batch, queue_next)) = add_batch {
+                    self.enqueue_library_tracks(batch, queue_next);
+                }
+                if let Some((path, fav)) = toggle_fav_path {
+                    self.sync_favorite_by_path(&path, fav);
                 }
             });
     }
@@ -1536,7 +2032,8 @@ impl VelvetAmpApp {
                                 ("V", "Cycle Visualizer Mode"),
                                 ("T", "Cycle Color Theme"),
                                 ("C", "Toggle Compact Mini-Player"),
-                                ("F", "Focus Playlist Search"),
+                                ("L", "Toggle Persistent Music Library"),
+                                ("F", "Focus Search Filter"),
                                 ("I", "Inspect Current Track Info"),
                                 ("?", "Toggle This Help Window"),
                             ] {
@@ -1574,6 +2071,18 @@ impl eframe::App for VelvetAmpApp {
 
         let snap = self.controller.snapshot();
         self.update_window_title(ctx, &snap);
+
+        // Record play count in persistent library when a new track starts playing.
+        if snap.state == PlaybackState::Playing
+            && let Some(track) = self.controller.playlist().current_track()
+            && self.last_played_track_id != Some(track.id)
+        {
+            let id = track.id;
+            let path = track.path.clone();
+            self.last_played_track_id = Some(id);
+            self.library.record_play(&path);
+            self.save_library();
+        }
 
         // Smooth 30fps repaint during playback or active sleep timer.
         if snap.state == PlaybackState::Playing || snap.sleep_remaining.is_some() {
@@ -1632,7 +2141,52 @@ impl eframe::App for VelvetAmpApp {
 
                 if !self.compact_mode {
                     ui.add_space(10.0);
-                    self.render_playlist(ui, &snap, palette);
+
+                    // Main tab switcher: Playlist vs Persistent Music Library
+                    ui.horizontal(|ui| {
+                        let pl_label = format!("📋 Playlist ({})", self.controller.playlist().len());
+                        let lib_label = format!("📚 Library ({})", self.library.len());
+                        let pl_fill = if self.active_tab == MainTab::Playlist {
+                            palette.accent_primary
+                        } else {
+                            palette.bg_elevated
+                        };
+                        let lib_fill = if self.active_tab == MainTab::Library {
+                            palette.accent_primary
+                        } else {
+                            palette.bg_elevated
+                        };
+
+                        if ui
+                            .add(
+                                Button::new(RichText::new(pl_label).strong().color(Color32::WHITE))
+                                    .fill(pl_fill)
+                                    .min_size(vec2(118.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.active_tab = MainTab::Playlist;
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(lib_label).strong().color(Color32::WHITE),
+                                )
+                                .fill(lib_fill)
+                                .min_size(vec2(118.0, 26.0)),
+                            )
+                            .on_hover_text("Persistent Music Library organized by Artist, Album, Genre, Year (L)")
+                            .clicked()
+                        {
+                            self.active_tab = MainTab::Library;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    match self.active_tab {
+                        MainTab::Playlist => self.render_playlist(ui, &snap, palette),
+                        MainTab::Library => self.render_library(ui, palette),
+                    }
                 }
             });
 
@@ -1642,6 +2196,180 @@ impl eframe::App for VelvetAmpApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_session();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_library_track_pane(
+    ui: &mut egui::Ui,
+    heading: &str,
+    tracks: &[LibraryTrack],
+    p: ThemePalette,
+    play_batch: &mut Option<Vec<Track>>,
+    add_batch: &mut Option<(Vec<Track>, bool)>,
+    toggle_fav_path: &mut Option<(PathBuf, bool)>,
+) {
+    let total_dur: Duration = tracks.iter().filter_map(LibraryTrack::duration).sum();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(heading)
+                .strong()
+                .size(14.0)
+                .color(p.accent_secondary),
+        );
+        ui.label(
+            RichText::new(format!("({} • {})", tracks.len(), format_duration(total_dur)))
+                .size(11.5)
+                .color(p.text_muted),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .small_button("+ Add All")
+                .on_hover_text("Append all tracks to Playlist")
+                .clicked()
+            {
+                *add_batch = Some((tracks.iter().map(LibraryTrack::to_track).collect(), false));
+            }
+            if ui
+                .add(
+                    Button::new(RichText::new("▶ Play All").size(11.0).color(Color32::WHITE))
+                        .fill(p.accent_primary)
+                        .min_size(vec2(0.0, 20.0)),
+                )
+                .on_hover_text("Replace Playlist and play all tracks")
+                .clicked()
+            {
+                *play_batch = Some(tracks.iter().map(LibraryTrack::to_track).collect());
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    ScrollArea::vertical()
+        .id_salt(("velvetamp_lib_tracks", heading))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (i, track) in tracks.iter().enumerate() {
+                let row_bg = if i % 2 == 0 {
+                    p.bg_surface
+                } else {
+                    p.bg_row_alt
+                };
+
+                let resp = Frame::new()
+                    .fill(row_bg)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let num = track
+                                .track_number
+                                .map(|n| format!("{n:02}"))
+                                .unwrap_or_else(|| format!("{:02}", i + 1));
+                            ui.label(
+                                RichText::new(num)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+
+                            let star = if track.favorite { "★" } else { "☆" };
+                            let star_col = if track.favorite {
+                                p.accent_secondary
+                            } else {
+                                p.text_muted
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(star).size(13.5).color(star_col),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Toggle Favorite")
+                                .clicked()
+                            {
+                                *toggle_fav_path = Some((track.path.clone(), !track.favorite));
+                            }
+
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(track.display_title())
+                                            .strong()
+                                            .size(12.5)
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}  •  {}",
+                                            track.display_artist(),
+                                            track.display_album()
+                                        ))
+                                        .size(10.5)
+                                        .color(p.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("+Q")
+                                    .on_hover_text("Queue Play Next")
+                                    .clicked()
+                                {
+                                    *add_batch = Some((vec![track.to_track()], true));
+                                }
+                                if ui
+                                    .small_button("+")
+                                    .on_hover_text("Add to Playlist")
+                                    .clicked()
+                                {
+                                    *add_batch = Some((vec![track.to_track()], false));
+                                }
+                                if ui
+                                    .small_button("▶")
+                                    .on_hover_text("Play Now")
+                                    .clicked()
+                                {
+                                    *play_batch = Some(vec![track.to_track()]);
+                                }
+
+                                ui.add_space(4.0);
+                                let dur_str = track
+                                    .duration()
+                                    .map(format_duration)
+                                    .unwrap_or_else(|| "--:--".to_string());
+                                ui.label(
+                                    RichText::new(dur_str)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                                if track.play_count > 0 {
+                                    ui.label(
+                                        RichText::new(format!("{}×", track.play_count))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(p.accent_secondary),
+                                    );
+                                }
+                            });
+                        });
+                    });
+
+                if resp.response.interact(Sense::click()).double_clicked() {
+                    *play_batch = Some(vec![track.to_track()]);
+                }
+            }
+        });
 }
 
 fn draw_cover_art(

@@ -10,6 +10,7 @@ A sleek, native Rust MPEG & audio file player with real-time DSP, FFT visualizat
 - **Album Artwork**: Extracts embedded cover art via `lofty` (with fallback to `cover.jpg` / `folder.jpg` / `album.jpg` in the track folder) and a stylized vinyl disc emblem when absent.
 - **A-B Section Loop**: Mark points A and B to loop any passage, visualized directly on the seek bar.
 - **Sleep Timer**: Countdown timer (`15`–`90` min) that automatically pauses playback.
+- **Persistent Music Library**: Automatically saves your indexed tracks, watched music folders, favorites, and play counts in `library.json` across launches; browse & organize by **Artists**, **Albums**, **Genres**, **Years**, **Favorites**, **Most Played**, or **Recently Added**, with one-click *Play All*, *Add to Playlist*, *Queue Next*, and folder *Rescan*.
 - **Playlist Power Tools**: Drag-and-drop files/folders/playlists, **M3U / M3U8 Import & Export**, **Up Next Play Queue** (`+Q`), **Favorites (`★`)** with filter toggle, **Sort** (Title, Artist, Album, Duration, Format, Track #, Reverse), **Remove Duplicates**, live search, and **Track Technical Info Inspector**.
 - **4 Premium Themes**: *Velvet Midnight*, *Classic Winamp*, *Obsidian Gold*, and *Cyber Synth*.
 - **Compact Mini-Player & Session Persistence**: Toggle compact deck view (`C`), dynamic window title (`▶ Title — Artist | VelvetAmp`), clickable Elapsed/Remaining clock, and automatic session save/restore.
@@ -34,7 +35,8 @@ A sleek, native Rust MPEG & audio file player with real-time DSP, FFT visualizat
 - `V` — Cycle Visualizer Mode
 - `T` — Cycle Color Theme
 - `C` — Toggle Compact Mini-Player
-- `F` — Focus Playlist Search
+- `L` — Toggle Persistent Music Library
+- `F` — Focus Search Filter
 - `I` — Inspect Current Track Info
 - `?` — Show Shortcuts Help
 

@@ -2,6 +2,7 @@ pub mod backend;
 pub mod controller;
 pub mod dsp;
 pub mod error;
+pub mod library;
 pub mod m3u;
 pub mod playlist;
 pub mod session;
@@ -14,6 +15,7 @@ pub use dsp::{
     DspSettings, EQ_BAND_FREQS, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, EqualizerSettings,
 };
 pub use error::{CoreError, CoreResult};
+pub use library::{LibraryGroup, LibraryTrack, LibraryView, MusicLibrary};
 pub use m3u::{export_m3u_string, is_m3u_path, load_m3u_file, parse_m3u_str, save_m3u_file};
 pub use playlist::{Playlist, PlaylistSortKey, RepeatMode};
 pub use session::SessionState;
@@ -295,5 +297,85 @@ mod tests {
         let json = serde_json::to_string(&session).unwrap();
         let restored: SessionState = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, session);
+    }
+
+    #[test]
+    fn music_library_groups_by_artist_album_year_and_persists_state() {
+        let mut lib = MusicLibrary::new();
+        let t1 = Track::with_metadata(
+            "music/track2.mp3",
+            TrackMetadata {
+                title: Some("Song Two".into()),
+                artist: Some("Miles Davis".into()),
+                album: Some("Kind of Blue".into()),
+                genre: Some("Jazz".into()),
+                year: Some(1959),
+                track_number: Some(2),
+                duration: Some(Duration::from_secs(300)),
+                ..Default::default()
+            },
+        );
+        let t2 = Track::with_metadata(
+            "music/track1.mp3",
+            TrackMetadata {
+                title: Some("Song One".into()),
+                artist: Some("Miles Davis".into()),
+                album: Some("Kind of Blue".into()),
+                genre: Some("Jazz".into()),
+                year: Some(1959),
+                track_number: Some(1),
+                duration: Some(Duration::from_secs(240)),
+                ..Default::default()
+            },
+        );
+        let t3 = Track::with_metadata(
+            "music/daft.mp3",
+            TrackMetadata {
+                title: Some("Giorgio".into()),
+                artist: Some("Daft Punk".into()),
+                album: Some("Random Access Memories".into()),
+                genre: Some("Electronic".into()),
+                year: Some(2013),
+                track_number: Some(3),
+                duration: Some(Duration::from_secs(544)),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(lib.upsert_tracks([&t1, &t2, &t3]), 3);
+        lib.set_favorite(Path::new("music/track1.mp3"), true);
+        lib.record_play(Path::new("music/daft.mp3"));
+        lib.record_play(Path::new("music/daft.mp3"));
+
+        // Upserting again preserves favorite & play_count
+        assert_eq!(lib.upsert_tracks([&t1, &t2, &t3]), 0);
+        assert!(lib.is_favorite(Path::new("music/track1.mp3")));
+        assert_eq!(
+            lib.query_tracks(LibraryView::MostPlayed, None, "")[0].play_count,
+            2
+        );
+
+        // Artist grouping sorted alphabetically
+        let artists = lib.groups(LibraryView::ByArtist, "");
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].key, "Daft Punk");
+        assert_eq!(artists[1].key, "Miles Davis");
+        assert_eq!(artists[1].track_count, 2);
+
+        // Album tracks sorted by track_number (Track 1 before Track 2)
+        let album_tracks = lib.query_tracks(LibraryView::ByAlbum, Some("Kind of Blue"), "");
+        assert_eq!(album_tracks.len(), 2);
+        assert_eq!(album_tracks[0].display_title(), "Song One");
+        assert_eq!(album_tracks[1].display_title(), "Song Two");
+
+        // Year grouping sorted newest first (2013 before 1959)
+        let years = lib.groups(LibraryView::ByYear, "");
+        assert_eq!(years[0].key, "2013");
+        assert_eq!(years[1].key, "1959");
+
+        // JSON persistence round-trip
+        let json = serde_json::to_string(&lib).unwrap();
+        let restored: MusicLibrary = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, lib);
     }
 }

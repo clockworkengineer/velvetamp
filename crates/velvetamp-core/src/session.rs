@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsp::DspSettings;
 use crate::error::{CoreError, CoreResult};
+use crate::library::LibraryView;
 use crate::playlist::RepeatMode;
 
 /// Persisted VelvetAmp user preferences and last session state.
@@ -20,6 +21,8 @@ pub struct SessionState {
     pub visualizer_mode: String,
     pub show_remaining_time: bool,
     pub compact_mode: bool,
+    pub active_tab: String,
+    pub library_view: LibraryView,
     pub playlist_paths: Vec<PathBuf>,
     pub favorite_paths: Vec<PathBuf>,
     pub current_index: Option<usize>,
@@ -37,6 +40,8 @@ impl Default for SessionState {
             visualizer_mode: "spectrum".to_string(),
             show_remaining_time: false,
             compact_mode: false,
+            active_tab: "playlist".to_string(),
+            library_view: LibraryView::ByArtist,
             playlist_paths: Vec::new(),
             favorite_paths: Vec::new(),
             current_index: None,
