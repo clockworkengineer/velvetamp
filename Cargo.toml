@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/velvetamp",
+    "crates/velvetamp-core",
+    "crates/velvetamp-audio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A sleek, Rust-powered MPEG and audio file player"
+
+[workspace.dependencies]
+velvetamp-core = { path = "crates/velvetamp-core" }
+velvetamp-audio = { path = "crates/velvetamp-audio" }

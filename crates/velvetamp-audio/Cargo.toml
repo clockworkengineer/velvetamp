@@ -1,0 +1,9 @@
+[package]
+name = "velvetamp-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audio decoding and output engine for VelvetAmp"
+
+[dependencies]
+velvetamp-core.workspace = true

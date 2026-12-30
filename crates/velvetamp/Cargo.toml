@@ -1,0 +1,10 @@
+[package]
+name = "velvetamp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VelvetAmp MPEG and audio file player"
+
+[dependencies]
+velvetamp-core.workspace = true
+velvetamp-audio.workspace = true
