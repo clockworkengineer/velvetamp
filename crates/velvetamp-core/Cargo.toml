@@ -3,6 +3,10 @@ name = "velvetamp-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Core types and playback state for VelvetAmp"
+description = "Core domain models, playlist engine, and player controller for VelvetAmp"
 
 [dependencies]
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,75 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dsp::DspSettings;
+use crate::error::{CoreError, CoreResult};
+use crate::playlist::RepeatMode;
+
+/// Persisted VelvetAmp user preferences and last session state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionState {
+    pub volume: f32,
+    pub muted: bool,
+    pub repeat: RepeatMode,
+    pub shuffle: bool,
+    pub dsp: DspSettings,
+    pub theme_id: String,
+    pub visualizer_mode: String,
+    pub show_remaining_time: bool,
+    pub compact_mode: bool,
+    pub playlist_paths: Vec<PathBuf>,
+    pub favorite_paths: Vec<PathBuf>,
+    pub current_index: Option<usize>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            volume: 0.85,
+            muted: false,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            dsp: DspSettings::default(),
+            theme_id: "velvet".to_string(),
+            visualizer_mode: "spectrum".to_string(),
+            show_remaining_time: false,
+            compact_mode: false,
+            playlist_paths: Vec::new(),
+            favorite_paths: Vec::new(),
+            current_index: None,
+        }
+    }
+}
+
+impl SessionState {
+    /// Returns the default OS-appropriate path for `session.json`.
+    pub fn default_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var_os("APPDATA").map(PathBuf::from);
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+
+        base.map(|dir| dir.join("VelvetAmp").join("session.json"))
+    }
+
+    pub fn load_from_path(path: &Path) -> CoreResult<Self> {
+        let data = fs::read_to_string(path)?;
+        serde_json::from_str(&data)
+            .map_err(|e| CoreError::Serialization(format!("failed to parse session: {e}")))
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> CoreResult<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| CoreError::Serialization(format!("failed to serialize session: {e}")))?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+}

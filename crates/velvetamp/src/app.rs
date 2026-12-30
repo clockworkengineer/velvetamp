@@ -1,0 +1,1721 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align, Button, Color32, ColorImage, ComboBox, CornerRadius, Frame, Key, Layout, Margin,
+    Rect, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, TextureHandle, TextureOptions,
+    Vec2, ViewportCommand, pos2, vec2,
+};
+use velvetamp_audio::{RodioBackend, extract_cover_art, read_track_from_path};
+use velvetamp_core::{
+    EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlaybackState, PlayerCommand, PlayerController,
+    PlayerSnapshot, PlaylistSortKey, RepeatMode, SUPPORTED_EXTENSIONS, SessionState, TrackId,
+    format_duration, format_file_size, is_m3u_path, is_supported_audio_path, load_m3u_file,
+    save_m3u_file, scan_audio_directory,
+};
+
+use crate::theme::{ThemeId, ThemePalette, apply_theme};
+use crate::visualizer::{VisualizerMode, draw_visualizer};
+
+pub struct VelvetAmpApp {
+    controller: PlayerController<RodioBackend>,
+    search_query: String,
+    favorites_only: bool,
+    seeking_secs: Option<f64>,
+    theme_id: ThemeId,
+    applied_theme: Option<ThemeId>,
+    visualizer_mode: VisualizerMode,
+    show_eq_drawer: bool,
+    show_remaining_time: bool,
+    compact_mode: bool,
+    show_shortcuts_modal: bool,
+    inspector_track_idx: Option<usize>,
+    status_toast: Option<String>,
+    last_window_title: String,
+    cover_cache_track_id: Option<TrackId>,
+    cover_texture: Option<TextureHandle>,
+    focus_search_next_frame: bool,
+}
+
+impl VelvetAmpApp {
+    pub fn new(initial_paths: Vec<PathBuf>) -> Self {
+        let backend = RodioBackend::new();
+        let mut controller = PlayerController::new(backend);
+
+        let mut theme_id = ThemeId::VelvetMidnight;
+        let mut visualizer_mode = VisualizerMode::Spectrum;
+        let mut show_remaining_time = false;
+        let mut compact_mode = false;
+        let mut restored_favorites: HashSet<PathBuf> = HashSet::new();
+        let mut restored_paths: Vec<PathBuf> = Vec::new();
+        let mut restored_index: Option<usize> = None;
+
+        if let Some(path) = SessionState::default_path()
+            && let Ok(session) = SessionState::load_from_path(&path)
+        {
+            let _ = controller.execute(PlayerCommand::SetVolume(session.volume));
+            if session.muted {
+                let _ = controller.execute(PlayerCommand::ToggleMute);
+            }
+            let _ = controller.execute(PlayerCommand::SetRepeat(session.repeat));
+            if session.shuffle {
+                let _ = controller.execute(PlayerCommand::ToggleShuffle);
+            }
+            let _ = controller.execute(PlayerCommand::SetDsp(session.dsp));
+
+            theme_id = ThemeId::from_id_str(&session.theme_id);
+            visualizer_mode = VisualizerMode::from_id_str(&session.visualizer_mode);
+            show_remaining_time = session.show_remaining_time;
+            compact_mode = session.compact_mode;
+            restored_favorites = session.favorite_paths.into_iter().collect();
+            restored_paths = session.playlist_paths;
+            restored_index = session.current_index;
+        }
+
+        let mut app = Self {
+            controller,
+            search_query: String::new(),
+            favorites_only: false,
+            seeking_secs: None,
+            theme_id,
+            applied_theme: None,
+            visualizer_mode,
+            show_eq_drawer: false,
+            show_remaining_time,
+            compact_mode,
+            show_shortcuts_modal: false,
+            inspector_track_idx: None,
+            status_toast: None,
+            last_window_title: String::from("VelvetAmp"),
+            cover_cache_track_id: None,
+            cover_texture: None,
+            focus_search_next_frame: false,
+        };
+
+        if !initial_paths.is_empty() {
+            app.ingest_paths(&initial_paths, true);
+        } else if !restored_paths.is_empty() {
+            let existing: Vec<PathBuf> = restored_paths.into_iter().filter(|p| p.exists()).collect();
+            app.ingest_paths(&existing, false);
+            for idx in 0..app.controller.playlist().len() {
+                if let Some(track) = app.controller.playlist_mut().get_mut(idx)
+                    && restored_favorites.contains(&track.path)
+                {
+                    track.favorite = true;
+                }
+            }
+            if let Some(idx) = restored_index
+                && idx < app.controller.playlist().len()
+            {
+                let _ = app.controller.playlist_mut().select(idx);
+            }
+        }
+
+        app
+    }
+
+    fn save_session(&self) {
+        let Some(path) = SessionState::default_path() else {
+            return;
+        };
+        let session = SessionState {
+            volume: self.controller.volume(),
+            muted: self.controller.is_muted(),
+            repeat: self.controller.playlist().repeat_mode(),
+            shuffle: self.controller.playlist().is_shuffle(),
+            dsp: self.controller.dsp(),
+            theme_id: self.theme_id.id_str().to_string(),
+            visualizer_mode: self.visualizer_mode.id_str().to_string(),
+            show_remaining_time: self.show_remaining_time,
+            compact_mode: self.compact_mode,
+            playlist_paths: self
+                .controller
+                .playlist()
+                .tracks()
+                .iter()
+                .map(|t| t.path.clone())
+                .collect(),
+            favorite_paths: self
+                .controller
+                .playlist()
+                .tracks()
+                .iter()
+                .filter(|t| t.favorite)
+                .map(|t| t.path.clone())
+                .collect(),
+            current_index: self.controller.playlist().current_index(),
+        };
+        let _ = session.save_to_path(&path);
+    }
+
+    fn ingest_paths(&mut self, paths: &[PathBuf], autoplay_if_idle: bool) {
+        let was_empty = self.controller.playlist().is_empty();
+        let mut loaded_tracks = Vec::new();
+
+        for path in paths {
+            if path.is_dir() {
+                if let Ok(files) = scan_audio_directory(path) {
+                    for file in files {
+                        loaded_tracks.push(read_track_from_path(&file));
+                    }
+                }
+            } else if path.is_file() && is_m3u_path(path) {
+                if let Ok(entries) = load_m3u_file(path) {
+                    for entry in entries {
+                        if entry.is_file() && is_supported_audio_path(&entry) {
+                            loaded_tracks.push(read_track_from_path(&entry));
+                        }
+                    }
+                }
+            } else if path.is_file() && is_supported_audio_path(path) {
+                loaded_tracks.push(read_track_from_path(path));
+            }
+        }
+
+        if loaded_tracks.is_empty() {
+            return;
+        }
+
+        self.controller.add_tracks(loaded_tracks);
+        if autoplay_if_idle && was_empty {
+            let _ = self.controller.execute(PlayerCommand::PlayIndex(0));
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn open_files_dialog(&mut self) {
+        let mut exts: Vec<&str> = SUPPORTED_EXTENSIONS.to_vec();
+        exts.push("m3u");
+        exts.push("m3u8");
+        if let Some(files) = rfd::FileDialog::new()
+            .set_title("Add Audio Files or Playlists to VelvetAmp")
+            .add_filter("Audio & Playlists", &exts)
+            .pick_files()
+        {
+            self.ingest_paths(&files, true);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_files_dialog(&mut self) {
+        self.open_folder_dialog();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn open_folder_dialog(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Add Folder to VelvetAmp")
+            .pick_folder()
+        {
+            self.ingest_paths(&[folder], true);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_folder_dialog(&mut self) {
+        let mut scanned = Vec::new();
+        for dir in [
+            "/storage/emulated/0/Music",
+            "/storage/emulated/0/Download",
+            "/sdcard/Music",
+        ] {
+            let p = PathBuf::from(dir);
+            if p.is_dir() {
+                scanned.push(p);
+            }
+        }
+        if scanned.is_empty() {
+            self.status_toast =
+                Some("Grant audio storage permission to scan /sdcard/Music.".to_string());
+        } else {
+            self.ingest_paths(&scanned, true);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn import_m3u_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title("Import M3U / M3U8 Playlist")
+            .add_filter("M3U Playlists", &["m3u", "m3u8"])
+            .pick_file()
+        {
+            self.ingest_paths(&[file], false);
+            self.status_toast = Some("Imported M3U playlist.".to_string());
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn import_m3u_dialog(&mut self) {
+        self.status_toast = Some("M3U import via file picker is available on desktop.".to_string());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn export_m3u_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title("Export Playlist as M3U8")
+            .set_file_name("velvetamp_playlist.m3u8")
+            .add_filter("M3U8 Playlist", &["m3u8"])
+            .save_file()
+        {
+            match save_m3u_file(&file, self.controller.playlist().tracks()) {
+                Ok(()) => {
+                    self.status_toast = Some(format!("Saved playlist to {}", file.display()));
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("Export failed: {e}"));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn export_m3u_dialog(&mut self) {
+        let out = PathBuf::from("/storage/emulated/0/Music/velvetamp_playlist.m3u8");
+        match save_m3u_file(&out, self.controller.playlist().tracks()) {
+            Ok(()) => self.status_toast = Some(format!("Saved playlist to {}", out.display())),
+            Err(e) => self.status_toast = Some(format!("Export failed: {e}")),
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.ingest_paths(&dropped, true);
+        }
+    }
+
+    fn refresh_cover_art(&mut self, ctx: &egui::Context) {
+        let current = self
+            .controller
+            .playlist()
+            .current_track()
+            .map(|t| (t.id, t.path.clone()));
+
+        match current {
+            None => {
+                self.cover_cache_track_id = None;
+                self.cover_texture = None;
+            }
+            Some((id, path)) if self.cover_cache_track_id != Some(id) => {
+                self.cover_cache_track_id = Some(id);
+                self.cover_texture = extract_cover_art(&path, 256).map(|art| {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [art.width, art.height],
+                        &art.rgba,
+                    );
+                    ctx.load_texture("velvetamp_cover_art", img, TextureOptions::LINEAR)
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn update_window_title(&mut self, ctx: &egui::Context, snap: &PlayerSnapshot) {
+        let desired = if let Some(track) = self.controller.playlist().current_track() {
+            let prefix = match snap.state {
+                PlaybackState::Playing => "▶ ",
+                PlaybackState::Paused => "❚❚ ",
+                PlaybackState::Stopped => "",
+            };
+            format!(
+                "{prefix}{} — {}  |  VelvetAmp",
+                track.display_title(),
+                track.display_artist()
+            )
+        } else {
+            "VelvetAmp".to_string()
+        };
+
+        if desired != self.last_window_title {
+            self.last_window_title = desired.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(desired));
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        let mut commands = Vec::new();
+        ctx.input(|i| {
+            let shift = i.modifiers.shift;
+            if i.key_pressed(Key::Space) {
+                commands.push(PlayerCommand::TogglePlayPause);
+            }
+            if i.key_pressed(Key::ArrowRight) {
+                commands.push(PlayerCommand::SeekRelativeSecs(if shift { 15 } else { 5 }));
+            }
+            if i.key_pressed(Key::ArrowLeft) {
+                commands.push(PlayerCommand::SeekRelativeSecs(if shift { -15 } else { -5 }));
+            }
+            if i.key_pressed(Key::ArrowUp) {
+                let vol = (self.controller.volume() + 0.05).min(1.0);
+                commands.push(PlayerCommand::SetVolume(vol));
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                let vol = (self.controller.volume() - 0.05).max(0.0);
+                commands.push(PlayerCommand::SetVolume(vol));
+            }
+            if i.key_pressed(Key::N) {
+                commands.push(PlayerCommand::Next);
+            }
+            if i.key_pressed(Key::P) {
+                commands.push(PlayerCommand::Previous);
+            }
+            if i.key_pressed(Key::M) {
+                commands.push(PlayerCommand::ToggleMute);
+            }
+            if i.key_pressed(Key::S) {
+                commands.push(PlayerCommand::ToggleShuffle);
+            }
+            if i.key_pressed(Key::R) {
+                commands.push(PlayerCommand::CycleRepeat);
+            }
+            if i.key_pressed(Key::A) {
+                commands.push(PlayerCommand::CycleAbLoop);
+            }
+            if i.key_pressed(Key::E) {
+                self.show_eq_drawer = !self.show_eq_drawer;
+            }
+            if i.key_pressed(Key::V) {
+                self.visualizer_mode = self.visualizer_mode.cycle();
+            }
+            if i.key_pressed(Key::T) {
+                self.theme_id = self.theme_id.cycle();
+            }
+            if i.key_pressed(Key::C) {
+                self.compact_mode = !self.compact_mode;
+            }
+            if i.key_pressed(Key::F) {
+                self.focus_search_next_frame = true;
+            }
+            if i.key_pressed(Key::I) {
+                if self.inspector_track_idx.is_some() {
+                    self.inspector_track_idx = None;
+                } else {
+                    self.inspector_track_idx = self.controller.playlist().current_index();
+                }
+            }
+            if i.key_pressed(Key::Slash) && shift {
+                self.show_shortcuts_modal = !self.show_shortcuts_modal;
+            }
+        });
+
+        for cmd in commands {
+            let _ = self.controller.execute(cmd);
+        }
+    }
+
+    fn render_now_playing_deck(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &PlayerSnapshot,
+        p: ThemePalette,
+    ) {
+        Frame::new()
+            .fill(p.bg_surface)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                // Header row: Brand + stream badges + utility buttons
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("VELVETAMP")
+                            .strong()
+                            .size(14.5)
+                            .color(p.accent_secondary),
+                    );
+
+                    if let Some(track) = self.controller.playlist().current_track() {
+                        badge(ui, track.format.label(), p.accent_primary);
+                        if let Some(br) = track.metadata.bitrate_kbps {
+                            badge(ui, &format!("{br} kbps"), p.bg_elevated);
+                        }
+                        if let Some(sr) = track.metadata.sample_rate_hz {
+                            badge(ui, &format!("{:.1} kHz", sr as f32 / 1000.0), p.bg_elevated);
+                        }
+                        if let Some(ch) = track.metadata.channels {
+                            let ch_label = match ch {
+                                1 => "MONO",
+                                2 => "STEREO",
+                                n => return_channel_label(n),
+                            };
+                            badge(ui, ch_label, p.bg_elevated);
+                        }
+                    } else {
+                        ui.label(RichText::new("MPEG / AUDIO").size(10.5).color(p.text_muted));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Button::new("?").min_size(vec2(24.0, 24.0)))
+                            .on_hover_text("Keyboard Shortcuts (?)")
+                            .clicked()
+                        {
+                            self.show_shortcuts_modal = !self.show_shortcuts_modal;
+                        }
+
+                        let mini_fill = if self.compact_mode {
+                            p.accent_primary
+                        } else {
+                            p.bg_elevated
+                        };
+                        if ui
+                            .add(Button::new("Mini").fill(mini_fill).min_size(vec2(40.0, 24.0)))
+                            .on_hover_text("Toggle Compact Mode (C)")
+                            .clicked()
+                        {
+                            self.compact_mode = !self.compact_mode;
+                        }
+
+                        // Sleep timer menu button
+                        let sleep_label = if let Some(rem) = snap.sleep_remaining {
+                            format!("💤 {}", format_duration(rem))
+                        } else {
+                            "💤".to_string()
+                        };
+                        ui.menu_button(
+                            RichText::new(sleep_label).color(if snap.sleep_remaining.is_some() {
+                                p.accent_secondary
+                            } else {
+                                p.text_primary
+                            }),
+                            |ui| {
+                                ui.label(RichText::new("Sleep Timer").strong());
+                                ui.separator();
+                                for mins in [15_u64, 30, 45, 60, 90] {
+                                    if ui.button(format!("{mins} minutes")).clicked() {
+                                        let _ = self.controller.execute(
+                                            PlayerCommand::SetSleepTimer(Some(Duration::from_secs(
+                                                mins * 60,
+                                            ))),
+                                        );
+                                        ui.close_menu();
+                                    }
+                                }
+                                if snap.sleep_remaining.is_some() {
+                                    ui.separator();
+                                    if ui.button("Cancel Timer").clicked() {
+                                        let _ = self
+                                            .controller
+                                            .execute(PlayerCommand::SetSleepTimer(None));
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        );
+
+                        // Theme menu button
+                        ui.menu_button("🎨", |ui| {
+                            ui.label(RichText::new("Theme").strong());
+                            ui.separator();
+                            for &tid in ThemeId::ALL {
+                                if ui.selectable_label(self.theme_id == tid, tid.label()).clicked()
+                                {
+                                    self.theme_id = tid;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+
+                        let eq_active = self.show_eq_drawer
+                            || (snap.dsp.eq.enabled && !snap.dsp.eq.is_flat());
+                        let eq_fill = if self.show_eq_drawer {
+                            p.accent_primary
+                        } else {
+                            p.bg_elevated
+                        };
+                        if ui
+                            .add(
+                                Button::new(RichText::new("EQ").strong().color(if eq_active {
+                                    Color32::WHITE
+                                } else {
+                                    p.text_muted
+                                }))
+                                .fill(eq_fill)
+                                .min_size(vec2(36.0, 24.0)),
+                            )
+                            .on_hover_text("Toggle 10-Band Graphic Equalizer & FX (E)")
+                            .clicked()
+                        {
+                            self.show_eq_drawer = !self.show_eq_drawer;
+                        }
+
+                        let (status_text, status_color) = match snap.state {
+                            PlaybackState::Playing => ("● PLAY", p.accent_secondary),
+                            PlaybackState::Paused => ("❚❚ PAUSE", p.accent_primary),
+                            PlaybackState::Stopped => ("■ STOP", p.text_muted),
+                        };
+                        ui.label(
+                            RichText::new(status_text)
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(status_color),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Main deck: Album Art + Track Metadata (left) + FFT/Scope Visualizer (right)
+                ui.columns(2, |cols| {
+                    cols[0].horizontal(|ui| {
+                        // Album artwork or vinyl emblem
+                        draw_cover_art(ui, self.cover_texture.as_ref(), snap.state, p);
+                        ui.add_space(10.0);
+
+                        ui.vertical(|ui| {
+                            if let Some(track) = self.controller.playlist().current_track() {
+                                let title_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(track.display_title())
+                                            .strong()
+                                            .size(18.0)
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                );
+                                if title_resp
+                                    .on_hover_text("Click to inspect track info (I)")
+                                    .clicked()
+                                {
+                                    self.inspector_track_idx = snap.current_index;
+                                }
+
+                                ui.add_space(2.0);
+                                let year_suffix = track
+                                    .metadata
+                                    .year
+                                    .map(|y| format!(" ({y})"))
+                                    .unwrap_or_default();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}  •  {}{year_suffix}",
+                                            track.display_artist(),
+                                            track.display_album()
+                                        ))
+                                        .size(12.5)
+                                        .color(p.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("No Track Loaded")
+                                        .strong()
+                                        .size(18.0)
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Drop MP3, FLAC, WAV, OGG, M4A, or M3U here")
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                );
+                            }
+
+                            ui.add_space(8.0);
+
+                            // Clickable Digital Clock (Elapsed vs Remaining)
+                            let elapsed = self
+                                .seeking_secs
+                                .map(Duration::from_secs_f64)
+                                .unwrap_or(snap.position);
+                            let total_str = snap
+                                .duration
+                                .map(format_duration)
+                                .unwrap_or_else(|| "--:--".to_string());
+                            let time_str = if self.show_remaining_time
+                                && let Some(dur) = snap.duration
+                            {
+                                let rem = dur.saturating_sub(elapsed);
+                                format!("-{} / {total_str}", format_duration(rem))
+                            } else {
+                                format!("{} / {total_str}", format_duration(elapsed))
+                            };
+
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(time_str)
+                                            .monospace()
+                                            .strong()
+                                            .size(17.0)
+                                            .color(p.accent_secondary),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Click to toggle elapsed / remaining time")
+                                .clicked()
+                            {
+                                self.show_remaining_time = !self.show_remaining_time;
+                            }
+                        });
+                    });
+
+                    cols[1].vertical(|ui| {
+                        if draw_visualizer(ui, &snap.levels, self.visualizer_mode, p) {
+                            self.visualizer_mode = self.visualizer_mode.cycle();
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Seek scrubber with A-B loop overlay
+                let total_secs = snap
+                    .duration
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let mut pos_secs = self
+                    .seeking_secs
+                    .unwrap_or(snap.position.as_secs_f64())
+                    .clamp(0.0, total_secs.max(1.0));
+
+                let slider_rect = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().slider_width = ui.available_width();
+                        let slider = Slider::new(&mut pos_secs, 0.0..=total_secs.max(1.0))
+                            .show_value(false)
+                            .trailing_fill(true);
+                        let resp = ui.add_enabled(total_secs > 0.0, slider);
+                        if resp.dragged() {
+                            self.seeking_secs = Some(pos_secs);
+                        }
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            self.seeking_secs = None;
+                            let _ = self
+                                .controller
+                                .execute(PlayerCommand::Seek(Duration::from_secs_f64(pos_secs)));
+                        }
+                        resp.rect
+                    })
+                    .inner;
+
+                // Paint A-B loop range indicators over the seek bar
+                if total_secs > 0.0
+                    && let Some(a) = snap.ab_loop.point_a
+                {
+                    let painter = ui.painter();
+                    let frac_a = (a.as_secs_f64() / total_secs).clamp(0.0, 1.0) as f32;
+                    let x_a = slider_rect.left() + slider_rect.width() * frac_a;
+                    painter.line_segment(
+                        [
+                            pos2(x_a, slider_rect.top()),
+                            pos2(x_a, slider_rect.bottom()),
+                        ],
+                        Stroke::new(2.0_f32, p.accent_secondary),
+                    );
+                    if let Some(b) = snap.ab_loop.point_b {
+                        let frac_b = (b.as_secs_f64() / total_secs).clamp(0.0, 1.0) as f32;
+                        let x_b = slider_rect.left() + slider_rect.width() * frac_b;
+                        let range_rect = Rect::from_min_max(
+                            pos2(x_a, slider_rect.top() + 3.0),
+                            pos2(x_b, slider_rect.bottom() - 3.0),
+                        );
+                        painter.rect_filled(
+                            range_rect,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(
+                                p.accent_secondary.r(),
+                                p.accent_secondary.g(),
+                                p.accent_secondary.b(),
+                                55,
+                            ),
+                        );
+                        painter.line_segment(
+                            [
+                                pos2(x_b, slider_rect.top()),
+                                pos2(x_b, slider_rect.bottom()),
+                            ],
+                            Stroke::new(2.0_f32, p.accent_secondary),
+                        );
+                    }
+                }
+
+                ui.add_space(8.0);
+
+                // Transport controls + A-B loop + speed + volume
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(Button::new("⏮").min_size(vec2(34.0, 32.0)))
+                        .on_hover_text("Previous (P)")
+                        .clicked()
+                    {
+                        let _ = self.controller.execute(PlayerCommand::Previous);
+                    }
+
+                    let play_label = if snap.state == PlaybackState::Playing {
+                        "⏸  Pause"
+                    } else {
+                        "▶  Play"
+                    };
+                    let play_btn =
+                        Button::new(RichText::new(play_label).strong().color(Color32::WHITE))
+                            .fill(p.accent_primary)
+                            .min_size(vec2(92.0, 32.0));
+                    if ui
+                        .add(play_btn)
+                        .on_hover_text("Play / Pause (Space)")
+                        .clicked()
+                    {
+                        let _ = self.controller.execute(PlayerCommand::TogglePlayPause);
+                    }
+
+                    if ui
+                        .add(Button::new("⏹").min_size(vec2(34.0, 32.0)))
+                        .on_hover_text("Stop")
+                        .clicked()
+                    {
+                        let _ = self.controller.execute(PlayerCommand::Stop);
+                    }
+
+                    if ui
+                        .add(Button::new("⏭").min_size(vec2(34.0, 32.0)))
+                        .on_hover_text("Next (N)")
+                        .clicked()
+                    {
+                        let _ = self.controller.execute(PlayerCommand::Next);
+                    }
+
+                    ui.separator();
+
+                    let shuffle_fill = if snap.shuffle {
+                        p.accent_primary
+                    } else {
+                        p.bg_elevated
+                    };
+                    if ui
+                        .add(Button::new("🔀").fill(shuffle_fill).min_size(vec2(34.0, 30.0)))
+                        .on_hover_text("Toggle Shuffle (S)")
+                        .clicked()
+                    {
+                        let _ = self.controller.execute(PlayerCommand::ToggleShuffle);
+                    }
+
+                    let repeat_fill = if snap.repeat != RepeatMode::Off {
+                        p.accent_primary
+                    } else {
+                        p.bg_elevated
+                    };
+                    if ui
+                        .add(
+                            Button::new(format!("🔁 {}", snap.repeat.label()))
+                                .fill(repeat_fill)
+                                .min_size(vec2(64.0, 30.0)),
+                        )
+                        .on_hover_text("Cycle Repeat Mode (R)")
+                        .clicked()
+                    {
+                        let _ = self.controller.execute(PlayerCommand::CycleRepeat);
+                    }
+
+                    // A-B Loop button
+                    let (ab_label, ab_fill) = match (snap.ab_loop.point_a, snap.ab_loop.point_b) {
+                        (None, _) => ("A-B".to_string(), p.bg_elevated),
+                        (Some(a), None) => (format!("A {}", format_duration(a)), p.accent_low),
+                        (Some(_), Some(_)) => ("A↔B".to_string(), p.accent_primary),
+                    };
+                    if ui
+                        .add(Button::new(ab_label).fill(ab_fill).min_size(vec2(48.0, 30.0)))
+                        .on_hover_text("Set / Cycle A-B Section Loop (A)")
+                        .clicked()
+                    {
+                        let _ = self.controller.execute(PlayerCommand::CycleAbLoop);
+                    }
+
+                    // Quick Speed badge
+                    let speed_str = format!("{:.2}x", snap.dsp.speed);
+                    let speed_fill = if (snap.dsp.speed - 1.0).abs() > 0.01 {
+                        p.accent_primary
+                    } else {
+                        p.bg_elevated
+                    };
+                    if ui
+                        .add(Button::new(speed_str).fill(speed_fill).min_size(vec2(46.0, 30.0)))
+                        .on_hover_text("Click to reset speed to 1.0x (open EQ for fine control)")
+                        .clicked()
+                    {
+                        if (snap.dsp.speed - 1.0).abs() > 0.01 {
+                            let _ = self.controller.execute(PlayerCommand::SetSpeed(1.0));
+                        } else {
+                            self.show_eq_drawer = true;
+                        }
+                    }
+
+                    // Volume controls aligned right
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut vol_pct = (snap.volume * 100.0).round();
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = 90.0;
+                            let resp = ui.add(
+                                Slider::new(&mut vol_pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .trailing_fill(true),
+                            );
+                            if resp.changed() {
+                                let _ = self
+                                    .controller
+                                    .execute(PlayerCommand::SetVolume(vol_pct / 100.0));
+                            }
+                        });
+
+                        let mute_icon = if snap.muted || snap.volume == 0.0 {
+                            "🔇"
+                        } else {
+                            "🔊"
+                        };
+                        if ui
+                            .add(Button::new(mute_icon).min_size(vec2(30.0, 28.0)))
+                            .on_hover_text("Toggle Mute (M)")
+                            .clicked()
+                        {
+                            let _ = self.controller.execute(PlayerCommand::ToggleMute);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_eq_drawer(&mut self, ui: &mut egui::Ui, snap: &PlayerSnapshot, p: ThemePalette) {
+        Frame::new()
+            .fill(p.bg_surface)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                // EQ Header row
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("10-BAND GRAPHIC EQUALIZER & DSP")
+                            .strong()
+                            .size(12.0)
+                            .color(p.accent_secondary),
+                    );
+                    ui.add_space(8.0);
+
+                    let mut eq_enabled = snap.dsp.eq.enabled;
+                    if ui.checkbox(&mut eq_enabled, "Enable EQ").changed() {
+                        let _ = self
+                            .controller
+                            .execute(PlayerCommand::SetEqEnabled(eq_enabled));
+                    }
+
+                    ui.add_space(8.0);
+
+                    ComboBox::from_id_salt("velvetamp_eq_preset")
+                        .selected_text(snap.dsp.eq.preset.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for &preset in EqPreset::ALL_BUILTINS {
+                                if ui
+                                    .selectable_label(snap.dsp.eq.preset == preset, preset.label())
+                                    .clicked()
+                                {
+                                    let _ = self
+                                        .controller
+                                        .execute(PlayerCommand::ApplyEqPreset(preset));
+                                }
+                            }
+                        });
+
+                    if ui.small_button("Reset Flat").clicked() {
+                        let _ = self
+                            .controller
+                            .execute(PlayerCommand::ApplyEqPreset(EqPreset::Flat));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            self.show_eq_drawer = false;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // 11 vertical sliders: Preamp + 10 EQ bands
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 82.0;
+
+                    // Preamp column
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!("{:+.0}", snap.dsp.eq.preamp_db))
+                                .monospace()
+                                .size(10.0)
+                                .color(p.accent_secondary),
+                        );
+                        let mut preamp = snap.dsp.eq.preamp_db;
+                        if ui
+                            .add_enabled(
+                                snap.dsp.eq.enabled,
+                                Slider::new(&mut preamp, EQ_MIN_DB..=EQ_MAX_DB)
+                                    .vertical()
+                                    .show_value(false),
+                            )
+                            .changed()
+                        {
+                            let _ = self.controller.execute(PlayerCommand::SetEqPreamp(preamp));
+                        }
+                        ui.label(
+                            RichText::new("PRE")
+                                .monospace()
+                                .strong()
+                                .size(10.0)
+                                .color(p.accent_secondary),
+                        );
+                    });
+
+                    ui.separator();
+
+                    // 10 frequency band sliders
+                    for (i, &label) in EQ_BAND_LABELS.iter().enumerate() {
+                        ui.vertical_centered(|ui| {
+                            let val = snap.dsp.eq.bands_db[i];
+                            ui.label(
+                                RichText::new(format!("{val:+.0}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(if val.abs() > 0.2 {
+                                        p.accent_primary
+                                    } else {
+                                        p.text_muted
+                                    }),
+                            );
+                            let mut gain = val;
+                            if ui
+                                .add_enabled(
+                                    snap.dsp.eq.enabled,
+                                    Slider::new(&mut gain, EQ_MIN_DB..=EQ_MAX_DB)
+                                        .vertical()
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                let _ = self.controller.execute(PlayerCommand::SetEqBand {
+                                    band: i,
+                                    gain_db: gain,
+                                });
+                            }
+                            ui.label(
+                                RichText::new(label)
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(p.text_muted),
+                            );
+                        });
+                    }
+
+                    ui.separator();
+
+                    // Right side: Balance + Playback Speed controls
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("STEREO BALANCE")
+                                .strong()
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("L").monospace().size(10.5).color(p.text_muted));
+                            let mut bal = snap.dsp.balance;
+                            ui.scope(|ui| {
+                                ui.spacing_mut().slider_width = 96.0;
+                                if ui
+                                    .add(Slider::new(&mut bal, -1.0..=1.0).show_value(false))
+                                    .changed()
+                                {
+                                    let _ =
+                                        self.controller.execute(PlayerCommand::SetBalance(bal));
+                                }
+                            });
+                            ui.label(RichText::new("R").monospace().size(10.5).color(p.text_muted));
+                            if ui
+                                .small_button("C")
+                                .on_hover_text("Center balance")
+                                .clicked()
+                            {
+                                let _ = self.controller.execute(PlayerCommand::SetBalance(0.0));
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        ui.label(
+                            RichText::new(format!("PLAYBACK SPEED ({:.2}x)", snap.dsp.speed))
+                                .strong()
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
+                        let mut speed = snap.dsp.speed;
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = 136.0;
+                            if ui
+                                .add(
+                                    Slider::new(&mut speed, 0.5..=2.0)
+                                        .step_by(0.05)
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                let _ = self.controller.execute(PlayerCommand::SetSpeed(speed));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for preset_spd in [0.75_f32, 1.0, 1.25, 1.5] {
+                                if ui.small_button(format!("{preset_spd}x")).clicked() {
+                                    let _ = self
+                                        .controller
+                                        .execute(PlayerCommand::SetSpeed(preset_spd));
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn render_playlist(&mut self, ui: &mut egui::Ui, snap: &PlayerSnapshot, p: ThemePalette) {
+        // Playlist toolbar
+        ui.horizontal(|ui| {
+            if ui.button("+ Files").clicked() {
+                self.open_files_dialog();
+            }
+            if ui.button("+ Folder").clicked() {
+                self.open_folder_dialog();
+            }
+
+            ui.menu_button("M3U", |ui| {
+                if ui.button("Import .m3u / .m3u8...").clicked() {
+                    ui.close_menu();
+                    self.import_m3u_dialog();
+                }
+                if ui
+                    .add_enabled(
+                        !self.controller.playlist().is_empty(),
+                        Button::new("Export .m3u8..."),
+                    )
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.export_m3u_dialog();
+                }
+            });
+
+            ui.menu_button("Sort", |ui| {
+                for (label, key) in [
+                    ("Title", PlaylistSortKey::Title),
+                    ("Artist", PlaylistSortKey::Artist),
+                    ("Album", PlaylistSortKey::Album),
+                    ("Duration", PlaylistSortKey::Duration),
+                    ("Format", PlaylistSortKey::Format),
+                    ("Track #", PlaylistSortKey::TrackNumber),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.controller.sort_playlist(key);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("Reverse Order").clicked() {
+                    self.controller.reverse_playlist();
+                    ui.close_menu();
+                }
+                if ui.button("Remove Duplicates").clicked() {
+                    let removed = self.controller.remove_duplicates();
+                    self.status_toast = Some(if removed == 0 {
+                        "No duplicate tracks found.".to_string()
+                    } else {
+                        format!("Removed {removed} duplicate track(s).")
+                    });
+                    ui.close_menu();
+                }
+            });
+
+            if ui
+                .add_enabled(!self.controller.playlist().is_empty(), Button::new("Clear"))
+                .clicked()
+            {
+                self.controller.clear_playlist();
+                self.inspector_track_idx = None;
+            }
+
+            ui.separator();
+
+            let fav_fill = if self.favorites_only {
+                p.accent_primary
+            } else {
+                p.bg_elevated
+            };
+            if ui
+                .add(Button::new("★").fill(fav_fill).min_size(vec2(26.0, 24.0)))
+                .on_hover_text("Filter Favorites Only")
+                .clicked()
+            {
+                self.favorites_only = !self.favorites_only;
+            }
+
+            let search_resp = ui.add(
+                TextEdit::singleline(&mut self.search_query)
+                    .hint_text("Filter tracks (F)...")
+                    .desired_width(160.0),
+            );
+            if self.focus_search_next_frame {
+                search_resp.request_focus();
+                self.focus_search_next_frame = false;
+            }
+            if !self.search_query.is_empty() && ui.small_button("✕").clicked() {
+                self.search_query.clear();
+            }
+
+            if snap.queue_len > 0
+                && ui
+                    .add(
+                        Button::new(format!("Queue: {} ✕", snap.queue_len))
+                            .fill(p.accent_low),
+                    )
+                    .on_hover_text("Click to clear Up Next queue")
+                    .clicked()
+            {
+                let _ = self.controller.execute(PlayerCommand::ClearQueue);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let count = self.controller.playlist().len();
+                let total = format_duration(self.controller.playlist().total_duration());
+                ui.label(
+                    RichText::new(format!(
+                        "{count} {}  •  {total}",
+                        if count == 1 { "track" } else { "tracks" }
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Playlist list body
+        Frame::new()
+            .fill(p.bg_surface)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                let filtered = self
+                    .controller
+                    .playlist()
+                    .filtered_indices(&self.search_query, self.favorites_only);
+
+                if self.controller.playlist().is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Your playlist is empty.\nClick \"+ Files\" or drag and drop MP3, FLAC, WAV, OGG, M4A, or M3U files here.",
+                            )
+                            .color(p.text_muted)
+                            .size(13.5),
+                        );
+                    });
+                    return;
+                }
+
+                if filtered.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("No tracks match your filter.")
+                                .color(p.text_muted)
+                                .size(13.5),
+                        );
+                    });
+                    return;
+                }
+
+                let mut play_clicked: Option<usize> = None;
+                let mut remove_clicked: Option<usize> = None;
+                let mut move_request: Option<(usize, usize)> = None;
+                let mut favorite_clicked: Option<usize> = None;
+                let mut queue_clicked: Option<usize> = None;
+                let mut inspect_clicked: Option<usize> = None;
+                let total_len = self.controller.playlist().len();
+
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for idx in filtered {
+                            let Some(track) = self.controller.playlist().get(idx) else {
+                                continue;
+                            };
+                            let is_current = snap.current_index == Some(idx);
+                            let queue_pos = self.controller.playlist().queue_position(idx);
+                            let row_bg = if is_current {
+                                p.bg_row_active
+                            } else if idx % 2 == 0 {
+                                p.bg_surface
+                            } else {
+                                p.bg_row_alt
+                            };
+
+                            let frame_resp = Frame::new()
+                                .fill(row_bg)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let num_text = if is_current
+                                            && snap.state == PlaybackState::Playing
+                                        {
+                                            "▶".to_string()
+                                        } else {
+                                            format!("{:02}", idx + 1)
+                                        };
+                                        ui.label(
+                                            RichText::new(num_text)
+                                                .monospace()
+                                                .strong()
+                                                .color(if is_current {
+                                                    p.accent_secondary
+                                                } else {
+                                                    p.text_muted
+                                                }),
+                                        );
+
+                                        let star = if track.favorite { "★" } else { "☆" };
+                                        let star_color = if track.favorite {
+                                            p.accent_secondary
+                                        } else {
+                                            p.text_muted
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(star)
+                                                        .size(14.0)
+                                                        .color(star_color),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_text("Toggle Favorite")
+                                            .clicked()
+                                        {
+                                            favorite_clicked = Some(idx);
+                                        }
+
+                                        ui.add_space(4.0);
+
+                                        ui.vertical(|ui| {
+                                            let title_color = if is_current {
+                                                p.accent_secondary
+                                            } else {
+                                                p.text_primary
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(track.display_title())
+                                                            .strong()
+                                                            .size(13.0)
+                                                            .color(title_color),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .double_clicked()
+                                            {
+                                                play_clicked = Some(idx);
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  •  {}",
+                                                    track.display_artist(),
+                                                    track.display_album()
+                                                ))
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                            );
+                                        });
+
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .small_button("✕")
+                                                .on_hover_text("Remove track")
+                                                .clicked()
+                                            {
+                                                remove_clicked = Some(idx);
+                                            }
+                                            if idx + 1 < total_len
+                                                && ui
+                                                    .small_button("▼")
+                                                    .on_hover_text("Move down")
+                                                    .clicked()
+                                            {
+                                                move_request = Some((idx, idx + 1));
+                                            }
+                                            if idx > 0
+                                                && ui
+                                                    .small_button("▲")
+                                                    .on_hover_text("Move up")
+                                                    .clicked()
+                                            {
+                                                move_request = Some((idx, idx - 1));
+                                            }
+                                            if ui
+                                                .small_button("ℹ")
+                                                .on_hover_text("Inspect Track Info")
+                                                .clicked()
+                                            {
+                                                inspect_clicked = Some(idx);
+                                            }
+                                            let q_label = match queue_pos {
+                                                Some(pos) => format!("Q{pos}"),
+                                                None => "+Q".to_string(),
+                                            };
+                                            if ui
+                                                .small_button(q_label)
+                                                .on_hover_text("Queue Play Next")
+                                                .clicked()
+                                            {
+                                                queue_clicked = Some(idx);
+                                            }
+                                            if ui
+                                                .small_button("▶")
+                                                .on_hover_text("Play track")
+                                                .clicked()
+                                            {
+                                                play_clicked = Some(idx);
+                                            }
+
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(track.formatted_duration())
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.add_space(4.0);
+                                            badge(ui, track.format.label(), p.bg_elevated);
+                                        });
+                                    });
+                                });
+
+                            if frame_resp.response.interact(Sense::click()).double_clicked() {
+                                play_clicked = Some(idx);
+                            }
+                        }
+                    });
+
+                if let Some(idx) = play_clicked {
+                    let _ = self.controller.execute(PlayerCommand::PlayIndex(idx));
+                }
+                if let Some(idx) = remove_clicked {
+                    let _ = self.controller.remove_track(idx);
+                    if self.inspector_track_idx == Some(idx) {
+                        self.inspector_track_idx = None;
+                    }
+                }
+                if let Some((from, to)) = move_request {
+                    let _ = self.controller.move_track(from, to);
+                }
+                if let Some(idx) = favorite_clicked {
+                    let _ = self.controller.execute(PlayerCommand::ToggleFavorite(idx));
+                }
+                if let Some(idx) = queue_clicked {
+                    let _ = self.controller.execute(PlayerCommand::EnqueueNext(idx));
+                }
+                if let Some(idx) = inspect_clicked {
+                    self.inspector_track_idx = Some(idx);
+                }
+            });
+    }
+
+    fn render_modals(&mut self, ctx: &egui::Context, p: ThemePalette) {
+        if let Some(idx) = self.inspector_track_idx {
+            let mut open = true;
+            if let Some(track) = self.controller.playlist().get(idx).cloned() {
+                egui::Window::new("Track Technical Info")
+                    .open(&mut open)
+                    .resizable(false)
+                    .collapsible(false)
+                    .default_width(420.0)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("track_info_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                info_row(ui, "Title", &track.display_title(), p);
+                                info_row(ui, "Artist", track.display_artist(), p);
+                                info_row(ui, "Album", track.display_album(), p);
+                                info_row(ui, "Genre", track.display_genre(), p);
+                                if let Some(y) = track.metadata.year {
+                                    info_row(ui, "Year", &y.to_string(), p);
+                                }
+                                if let Some(n) = track.metadata.track_number {
+                                    info_row(ui, "Track #", &n.to_string(), p);
+                                }
+                                info_row(ui, "Format", track.format.label(), p);
+                                info_row(ui, "Duration", &track.formatted_duration(), p);
+                                if let Some(br) = track.metadata.bitrate_kbps {
+                                    info_row(ui, "Bitrate", &format!("{br} kbps"), p);
+                                }
+                                if let Some(sr) = track.metadata.sample_rate_hz {
+                                    info_row(
+                                        ui,
+                                        "Sample Rate",
+                                        &format!("{sr} Hz ({:.1} kHz)", sr as f32 / 1000.0),
+                                        p,
+                                    );
+                                }
+                                if let Some(ch) = track.metadata.channels {
+                                    info_row(ui, "Channels", &ch.to_string(), p);
+                                }
+                                if let Some(sz) = track.metadata.file_size_bytes {
+                                    info_row(ui, "File Size", &format_file_size(sz), p);
+                                }
+                                info_row(
+                                    ui,
+                                    "Embedded Art",
+                                    if track.metadata.has_cover_art {
+                                        "Yes"
+                                    } else {
+                                        "None"
+                                    },
+                                    p,
+                                );
+                                if let Some(comment) = track.metadata.comment.as_deref()
+                                    && !comment.trim().is_empty()
+                                {
+                                    info_row(ui, "Comment", comment.trim(), p);
+                                }
+                                info_row(ui, "File Path", &track.path.to_string_lossy(), p);
+                            });
+                    });
+            } else {
+                open = false;
+            }
+            if !open {
+                self.inspector_track_idx = None;
+            }
+        }
+
+        if self.show_shortcuts_modal {
+            let mut open = true;
+            egui::Window::new("VelvetAmp Keyboard Shortcuts")
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .default_width(340.0)
+                .show(ctx, |ui| {
+                    egui::Grid::new("shortcuts_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 5.0])
+                        .show(ui, |ui| {
+                            for (key, desc) in [
+                                ("Space", "Play / Pause"),
+                                ("Left / Right", "Seek -5s / +5s (Shift: ±15s)"),
+                                ("Up / Down", "Volume +5% / -5%"),
+                                ("N / P", "Next / Previous Track"),
+                                ("M", "Mute / Unmute"),
+                                ("S", "Toggle Shuffle"),
+                                ("R", "Cycle Repeat (Off / All / One)"),
+                                ("A", "Cycle A-B Section Loop"),
+                                ("E", "Toggle 10-Band EQ & FX Drawer"),
+                                ("V", "Cycle Visualizer Mode"),
+                                ("T", "Cycle Color Theme"),
+                                ("C", "Toggle Compact Mini-Player"),
+                                ("F", "Focus Playlist Search"),
+                                ("I", "Inspect Current Track Info"),
+                                ("?", "Toggle This Help Window"),
+                            ] {
+                                ui.label(
+                                    RichText::new(key)
+                                        .monospace()
+                                        .strong()
+                                        .color(p.accent_secondary),
+                                );
+                                ui.label(RichText::new(desc).color(p.text_primary));
+                                ui.end_row();
+                            }
+                        });
+                });
+            if !open {
+                self.show_shortcuts_modal = false;
+            }
+        }
+    }
+}
+
+impl eframe::App for VelvetAmpApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let palette = self.theme_id.palette();
+        if self.applied_theme != Some(self.theme_id) {
+            apply_theme(ctx, palette);
+            self.applied_theme = Some(self.theme_id);
+        }
+
+        // Advance playback state (sleep timer, A-B loop, auto-next).
+        self.controller.tick();
+        self.handle_dropped_files(ctx);
+        self.handle_shortcuts(ctx);
+        self.refresh_cover_art(ctx);
+
+        let snap = self.controller.snapshot();
+        self.update_window_title(ctx, &snap);
+
+        // Smooth 30fps repaint during playback or active sleep timer.
+        if snap.state == PlaybackState::Playing || snap.sleep_remaining.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(palette.bg_deep).inner_margin(Margin::same(14)))
+            .show(ctx, |ui| {
+                // Error banner
+                if let Some(err) = &snap.last_error {
+                    Frame::new()
+                        .fill(palette.error_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.accent_primary))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("⚠ {err}")).color(Color32::WHITE));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        self.controller.clear_error();
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // Info toast banner
+                if let Some(msg) = self.status_toast.clone() {
+                    Frame::new()
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, palette.accent_secondary))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(msg).color(palette.text_primary));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("✕").clicked() {
+                                        self.status_toast = None;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                self.render_now_playing_deck(ui, &snap, palette);
+
+                if self.show_eq_drawer {
+                    ui.add_space(10.0);
+                    self.render_eq_drawer(ui, &snap, palette);
+                }
+
+                if !self.compact_mode {
+                    ui.add_space(10.0);
+                    self.render_playlist(ui, &snap, palette);
+                }
+            });
+
+        self.render_modals(ctx, palette);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
+    }
+}
+
+fn draw_cover_art(
+    ui: &mut egui::Ui,
+    texture: Option<&TextureHandle>,
+    state: PlaybackState,
+    p: ThemePalette,
+) {
+    let size = Vec2::splat(82.0);
+    if let Some(tex) = texture {
+        ui.add(
+            egui::Image::new((tex.id(), size))
+                .corner_radius(CornerRadius::same(8)),
+        );
+        return;
+    }
+
+    // Stylized vinyl disc fallback when track has no cover art
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), p.bg_vis);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let center = rect.center();
+    painter.circle_filled(center, 31.0, p.bg_elevated);
+    painter.circle_stroke(center, 31.0, Stroke::new(1.2_f32, p.border_subtle));
+    painter.circle_stroke(center, 22.0, Stroke::new(0.8_f32, p.border_subtle));
+    let label_color = if state == PlaybackState::Playing {
+        p.accent_primary
+    } else {
+        p.accent_low
+    };
+    painter.circle_filled(center, 11.0, label_color);
+    painter.circle_filled(center, 3.0, p.bg_vis);
+}
+
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str, p: ThemePalette) {
+    ui.label(RichText::new(label).strong().color(p.text_muted));
+    ui.label(RichText::new(value).color(p.text_primary));
+    ui.end_row();
+}
+
+fn badge(ui: &mut egui::Ui, label: &str, fill: Color32) {
+    Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label)
+                    .monospace()
+                    .strong()
+                    .size(10.0)
+                    .color(Color32::WHITE),
+            );
+        });
+}
+
+fn return_channel_label(ch: u8) -> &'static str {
+    match ch {
+        6 => "5.1 CH",
+        8 => "7.1 CH",
+        _ => "MULTI",
+    }
+}
+
+pub fn collect_cli_paths(args: impl Iterator<Item = String>) -> Vec<PathBuf> {
+    args.skip(1)
+        .map(PathBuf::from)
+        .filter(|p| Path::new(p).exists())
+        .collect()
+}

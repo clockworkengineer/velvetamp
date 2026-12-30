@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>VelvetAmp</string>
+    <key>CFBundleDisplayName</key>
+    <string>VelvetAmp</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.velvetamp.player</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>velvetamp</string>
+    <key>CFBundleIconFile</key>
+    <string>velvetamp.icns</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Audio File</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>mp3</string>
+                <string>mp2</string>
+                <string>mp1</string>
+                <string>mpeg</string>
+                <string>flac</string>
+                <string>wav</string>
+                <string>ogg</string>
+                <string>m4a</string>
+                <string>aac</string>
+                <string>m3u</string>
+                <string>m3u8</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

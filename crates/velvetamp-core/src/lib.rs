@@ -1,53 +1,299 @@
-use std::path::PathBuf;
-use std::time::Duration;
+pub mod backend;
+pub mod controller;
+pub mod dsp;
+pub mod error;
+pub mod m3u;
+pub mod playlist;
+pub mod session;
+pub mod state;
+pub mod track;
 
-/// Playback transport state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PlaybackState {
-    #[default]
-    Stopped,
-    Playing,
-    Paused,
-}
-
-/// Basic metadata and location for an audio track.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Track {
-    pub path: PathBuf,
-    pub title: Option<String>,
-    pub artist: Option<String>,
-    pub duration: Option<Duration>,
-}
-
-impl Track {
-    pub fn from_path(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            title: None,
-            artist: None,
-            duration: None,
-        }
-    }
-
-    pub fn display_name(&self) -> String {
-        if let Some(title) = &self.title {
-            return title.clone();
-        }
-        self.path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Unknown Track")
-            .to_string()
-    }
-}
+pub use backend::AudioBackend;
+pub use controller::{PlayerController, scan_audio_directory};
+pub use dsp::{
+    DspSettings, EQ_BAND_FREQS, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, EqualizerSettings,
+};
+pub use error::{CoreError, CoreResult};
+pub use m3u::{export_m3u_string, is_m3u_path, load_m3u_file, parse_m3u_str, save_m3u_file};
+pub use playlist::{Playlist, PlaylistSortKey, RepeatMode};
+pub use session::SessionState;
+pub use state::{AbLoop, AudioLevels, PlaybackState, PlayerCommand, PlayerSnapshot, SleepTimer};
+pub use track::{
+    AudioFormat, SUPPORTED_EXTENSIONS, Track, TrackId, TrackMetadata, format_duration,
+    format_file_size, is_supported_audio_path,
+};
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
     use super::*;
 
+    #[derive(Default)]
+    struct MockBackend {
+        loaded_path: Option<PathBuf>,
+        playing: bool,
+        position: Duration,
+        volume: f32,
+        finished: bool,
+        default_duration: Option<Duration>,
+    }
+
+    impl AudioBackend for MockBackend {
+        fn load(&mut self, path: &Path) -> CoreResult<Option<Duration>> {
+            self.loaded_path = Some(path.to_path_buf());
+            self.position = Duration::ZERO;
+            self.finished = false;
+            self.playing = false;
+            Ok(self.default_duration)
+        }
+
+        fn play(&mut self) -> CoreResult<()> {
+            self.playing = true;
+            Ok(())
+        }
+
+        fn pause(&mut self) -> CoreResult<()> {
+            self.playing = false;
+            Ok(())
+        }
+
+        fn stop(&mut self) -> CoreResult<()> {
+            self.playing = false;
+            self.position = Duration::ZERO;
+            self.finished = false;
+            Ok(())
+        }
+
+        fn seek(&mut self, position: Duration) -> CoreResult<()> {
+            self.position = position;
+            Ok(())
+        }
+
+        fn set_volume(&mut self, volume: f32) {
+            self.volume = volume;
+        }
+
+        fn position(&self) -> Duration {
+            self.position
+        }
+
+        fn is_finished(&self) -> bool {
+            self.finished
+        }
+    }
+
+    fn make_track(name: &str, secs: u64) -> Track {
+        Track::with_metadata(
+            format!("music/{name}.mp3"),
+            TrackMetadata {
+                title: Some(name.to_string()),
+                artist: Some("Velvet Artist".to_string()),
+                album: Some("Midnight Sessions".to_string()),
+                duration: Some(Duration::from_secs(secs)),
+                ..Default::default()
+            },
+        )
+    }
+
     #[test]
-    fn track_display_name_falls_back_to_filename() {
+    fn format_duration_formats_minutes_and_hours() {
+        assert_eq!(format_duration(Duration::from_secs(65)), "01:05");
+        assert_eq!(format_duration(Duration::from_secs(3661)), "01:01:01");
+    }
+
+    #[test]
+    fn track_display_title_falls_back_to_file_stem() {
         let track = Track::from_path("music/midnight_groove.mp3");
-        assert_eq!(track.display_name(), "midnight_groove.mp3");
+        assert_eq!(track.display_title(), "midnight_groove");
+        assert_eq!(track.format, AudioFormat::Mp3);
+    }
+
+    #[test]
+    fn playlist_reorder_updates_current_index() {
+        let mut pl = Playlist::new();
+        pl.add_tracks([make_track("A", 100), make_track("B", 200), make_track("C", 300)]);
+        pl.select(1).unwrap();
+        assert_eq!(pl.current_track().unwrap().display_title(), "B");
+
+        pl.move_track(1, 0).unwrap();
+        assert_eq!(pl.current_index(), Some(0));
+        assert_eq!(pl.current_track().unwrap().display_title(), "B");
+    }
+
+    #[test]
+    fn controller_auto_advances_and_respects_repeat_modes() {
+        let backend = MockBackend {
+            default_duration: Some(Duration::from_secs(180)),
+            ..Default::default()
+        };
+        let mut ctrl = PlayerController::new(backend);
+        ctrl.add_tracks([make_track("Track 1", 180), make_track("Track 2", 200)]);
+
+        ctrl.execute(PlayerCommand::Play).unwrap();
+        assert_eq!(ctrl.state(), PlaybackState::Playing);
+        assert_eq!(ctrl.playlist().current_index(), Some(0));
+
+        // Finish Track 1 -> advances to Track 2
+        ctrl.backend_mut().finished = true;
+        ctrl.tick();
+        assert_eq!(ctrl.playlist().current_index(), Some(1));
+        assert_eq!(ctrl.state(), PlaybackState::Playing);
+
+        // RepeatMode::One keeps playing Track 2
+        ctrl.execute(PlayerCommand::SetRepeat(RepeatMode::One)).unwrap();
+        ctrl.backend_mut().finished = true;
+        ctrl.tick();
+        assert_eq!(ctrl.playlist().current_index(), Some(1));
+        assert_eq!(ctrl.state(), PlaybackState::Playing);
+
+        // RepeatMode::Off stops at end of playlist
+        ctrl.execute(PlayerCommand::SetRepeat(RepeatMode::Off)).unwrap();
+        ctrl.backend_mut().finished = true;
+        ctrl.tick();
+        assert_eq!(ctrl.state(), PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn previous_restarts_track_when_past_three_seconds() {
+        let mut ctrl = PlayerController::new(MockBackend::default());
+        ctrl.add_tracks([make_track("Track 1", 180), make_track("Track 2", 200)]);
+        ctrl.execute(PlayerCommand::PlayIndex(1)).unwrap();
+
+        ctrl.backend_mut().position = Duration::from_secs(10);
+        ctrl.execute(PlayerCommand::Previous).unwrap();
+        assert_eq!(ctrl.playlist().current_index(), Some(1));
+        assert_eq!(ctrl.backend().position(), Duration::ZERO);
+
+        // Pressing previous again at 0s jumps to Track 1
+        ctrl.execute(PlayerCommand::Previous).unwrap();
+        assert_eq!(ctrl.playlist().current_index(), Some(0));
+    }
+
+    #[test]
+    fn volume_and_mute_control_effective_backend_gain() {
+        let mut ctrl = PlayerController::new(MockBackend::default());
+        ctrl.execute(PlayerCommand::SetVolume(0.6)).unwrap();
+        assert!((ctrl.backend().volume - 0.6).abs() < f32::EPSILON);
+
+        ctrl.execute(PlayerCommand::ToggleMute).unwrap();
+        assert!(ctrl.is_muted());
+        assert_eq!(ctrl.backend().volume, 0.0);
+
+        ctrl.execute(PlayerCommand::ToggleMute).unwrap();
+        assert!(!ctrl.is_muted());
+        assert!((ctrl.backend().volume - 0.6).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn ab_loop_seeks_back_to_point_a_on_tick() {
+        let mut ctrl = PlayerController::new(MockBackend {
+            default_duration: Some(Duration::from_secs(180)),
+            ..Default::default()
+        });
+        ctrl.add_track(make_track("Loopable", 180));
+        ctrl.execute(PlayerCommand::Play).unwrap();
+
+        ctrl.backend_mut().position = Duration::from_secs(10);
+        ctrl.execute(PlayerCommand::CycleAbLoop).unwrap();
+        assert_eq!(ctrl.ab_loop().point_a, Some(Duration::from_secs(10)));
+        assert_eq!(ctrl.ab_loop().point_b, None);
+
+        ctrl.backend_mut().position = Duration::from_secs(20);
+        ctrl.execute(PlayerCommand::CycleAbLoop).unwrap();
+        assert!(ctrl.ab_loop().is_active());
+
+        // Reaching point B triggers seek back to point A
+        ctrl.backend_mut().position = Duration::from_secs(21);
+        ctrl.tick();
+        assert_eq!(ctrl.backend().position(), Duration::from_secs(10));
+
+        // Cycling a third time clears the A-B loop
+        ctrl.execute(PlayerCommand::CycleAbLoop).unwrap();
+        assert!(!ctrl.ab_loop().is_active());
+    }
+
+    #[test]
+    fn up_next_queue_takes_priority_on_next_and_auto_advance() {
+        let mut ctrl = PlayerController::new(MockBackend::default());
+        ctrl.add_tracks([
+            make_track("One", 100),
+            make_track("Two", 100),
+            make_track("Three", 100),
+        ]);
+        ctrl.execute(PlayerCommand::PlayIndex(0)).unwrap();
+        ctrl.execute(PlayerCommand::EnqueueNext(2)).unwrap();
+        assert_eq!(ctrl.playlist().queue_position(2), Some(1));
+
+        ctrl.execute(PlayerCommand::Next).unwrap();
+        assert_eq!(ctrl.playlist().current_index(), Some(2));
+        assert!(ctrl.playlist().up_next().is_empty());
+    }
+
+    #[test]
+    fn playlist_sort_dedup_and_favorites_filter() {
+        let mut pl = Playlist::new();
+        pl.add_tracks([
+            make_track("Charlie", 300),
+            make_track("Alpha", 120),
+            make_track("Bravo", 200),
+            make_track("Alpha", 120), // duplicate path
+        ]);
+        assert_eq!(pl.remove_duplicates(), 1);
+        assert_eq!(pl.len(), 3);
+
+        pl.select(0).unwrap(); // Charlie
+        pl.sort_by(PlaylistSortKey::Title);
+        assert_eq!(pl.tracks()[0].display_title(), "Alpha");
+        assert_eq!(pl.tracks()[1].display_title(), "Bravo");
+        assert_eq!(pl.tracks()[2].display_title(), "Charlie");
+        assert_eq!(pl.current_track().unwrap().display_title(), "Charlie");
+
+        pl.toggle_favorite(1).unwrap(); // Bravo
+        assert_eq!(pl.filtered_indices("", true), vec![1]);
+    }
+
+    #[test]
+    fn eq_presets_and_band_clamping() {
+        let mut eq = EqualizerSettings::default();
+        assert!(eq.is_flat());
+
+        eq.apply_preset(EqPreset::BassBoost);
+        assert_eq!(eq.preset, EqPreset::BassBoost);
+        assert!(!eq.is_flat());
+        assert!(eq.bands_db[0] > 5.0);
+
+        eq.set_band(0, 99.0);
+        assert_eq!(eq.bands_db[0], EQ_MAX_DB);
+        assert_eq!(eq.preset, EqPreset::Custom);
+    }
+
+    #[test]
+    fn m3u_export_and_parse_round_trip() {
+        let tracks = vec![make_track("First", 125), make_track("Second", 240)];
+        let m3u = export_m3u_string(&tracks);
+        assert!(m3u.starts_with("#EXTM3U"));
+        assert!(m3u.contains("#EXTINF:125,Velvet Artist - First"));
+
+        let parsed = parse_m3u_str(&m3u, None);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], PathBuf::from("music/First.mp3"));
+        assert_eq!(parsed[1], PathBuf::from("music/Second.mp3"));
+    }
+
+    #[test]
+    fn session_state_round_trip_json() {
+        let mut session = SessionState {
+            volume: 0.72,
+            theme_id: "cyber".to_string(),
+            ..Default::default()
+        };
+        session.dsp.speed = 1.25;
+        session.dsp.eq.apply_preset(EqPreset::Rock);
+
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: SessionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, session);
     }
 }
