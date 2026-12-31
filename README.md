@@ -12,7 +12,7 @@ A sleek, native Rust MPEG & audio file player with real-time DSP, FFT visualizat
 - **Sleep Timer**: Countdown timer (`15`–`90` min) that automatically pauses playback.
 - **Persistent Music Library**: Automatically saves your indexed tracks, watched music folders, favorites, and play counts in `library.json` across launches; browse & organize by **Artists**, **Albums**, **Genres**, **Years**, **Favorites**, **Most Played**, or **Recently Added**, with one-click *Play All*, *Add to Playlist*, *Queue Next*, and folder *Rescan*.
 - **Playlist Power Tools**: Drag-and-drop files/folders/playlists, **M3U / M3U8 Import & Export**, **Up Next Play Queue** (`+Q`), **Favorites (`★`)** with filter toggle, **Sort** (Title, Artist, Album, Duration, Format, Track #, Reverse), **Remove Duplicates**, live search, and **Track Technical Info Inspector**.
-- **4 Premium Themes**: *Velvet Midnight*, *Classic Winamp*, *Obsidian Gold*, and *Cyber Synth*.
+- **8 Premium Themes**: *Velvet Midnight*, *Classic Winamp*, *Obsidian Gold*, *Cyber Synth*, *Nordic Frost*, *Ember Vinyl*, *Emerald Studio*, and *Alabaster Light*.
 - **Compact Mini-Player & Session Persistence**: Toggle compact deck view (`C`), dynamic window title (`▶ Title — Artist | VelvetAmp`), clickable Elapsed/Remaining clock, and automatic session save/restore.
 
 ## Workspace Layout
