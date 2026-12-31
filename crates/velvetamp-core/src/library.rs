@@ -456,6 +456,93 @@ impl MusicLibrary {
         groups
     }
 
+    /// Returns albums belonging to a specific artist, genre, or year (for WMP-style drill-down).
+    pub fn albums_in_group(
+        &self,
+        view: LibraryView,
+        group_key: &str,
+        query: &str,
+    ) -> Vec<LibraryGroup> {
+        let key_lower = group_key.to_ascii_lowercase();
+        let mut map: BTreeMap<String, (String, Option<u32>, usize, Duration)> = BTreeMap::new();
+
+        for track in &self.tracks {
+            if !track.matches_query(query) {
+                continue;
+            }
+            let matches_group = match view {
+                LibraryView::ByArtist => track.display_artist().to_ascii_lowercase() == key_lower,
+                LibraryView::ByGenre => track.display_genre().to_ascii_lowercase() == key_lower,
+                LibraryView::ByYear => track.display_year().to_ascii_lowercase() == key_lower,
+                _ => false,
+            };
+            if !matches_group {
+                continue;
+            }
+
+            let album_name = track.display_album().to_string();
+            let sort_key = album_name.to_ascii_lowercase();
+            let entry = map
+                .entry(sort_key)
+                .or_insert_with(|| (album_name, track.year, 0, Duration::ZERO));
+            if entry.1.is_none() {
+                entry.1 = track.year;
+            }
+            entry.2 += 1;
+            if let Some(d) = track.duration() {
+                entry.3 += d;
+            }
+        }
+
+        map.into_values()
+            .map(|(key, year, track_count, total_duration)| LibraryGroup {
+                key,
+                subtitle: year.map(|y| y.to_string()),
+                track_count,
+                total_duration,
+            })
+            .collect()
+    }
+
+    /// Returns all tracks in a specific album, optionally scoped to an artist/genre/year,
+    /// sorted naturally by track number then title.
+    pub fn tracks_for_album(
+        &self,
+        parent_filter: Option<(LibraryView, &str)>,
+        album: &str,
+        query: &str,
+    ) -> Vec<&LibraryTrack> {
+        let album_lower = album.to_ascii_lowercase();
+        let parent_lower = parent_filter.map(|(v, k)| (v, k.to_ascii_lowercase()));
+
+        let mut results: Vec<&LibraryTrack> = self
+            .tracks
+            .iter()
+            .filter(|t| t.matches_query(query))
+            .filter(|t| t.display_album().to_ascii_lowercase() == album_lower)
+            .filter(|t| match &parent_lower {
+                Some((LibraryView::ByArtist, k)) => {
+                    t.display_artist().to_ascii_lowercase() == *k
+                }
+                Some((LibraryView::ByGenre, k)) => t.display_genre().to_ascii_lowercase() == *k,
+                Some((LibraryView::ByYear, k)) => t.display_year().to_ascii_lowercase() == *k,
+                _ => true,
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            a.track_number
+                .unwrap_or(u32::MAX)
+                .cmp(&b.track_number.unwrap_or(u32::MAX))
+                .then_with(|| {
+                    a.display_title()
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_title().to_ascii_lowercase())
+                })
+        });
+        results
+    }
+
     /// Returns tracks belonging to the given `view`, optional `group_key`, and search `query`,
     /// sorted naturally for that view.
     pub fn query_tracks(

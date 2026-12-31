@@ -373,6 +373,18 @@ mod tests {
         assert_eq!(years[0].key, "2013");
         assert_eq!(years[1].key, "1959");
 
+        // WMP-style hierarchical drill-down: Artist -> Albums -> Tracks
+        let miles_albums = lib.albums_in_group(LibraryView::ByArtist, "Miles Davis", "");
+        assert_eq!(miles_albums.len(), 1);
+        assert_eq!(miles_albums[0].key, "Kind of Blue");
+        assert_eq!(miles_albums[0].subtitle.as_deref(), Some("1959"));
+
+        let drill_tracks =
+            lib.tracks_for_album(Some((LibraryView::ByArtist, "Miles Davis")), "Kind of Blue", "");
+        assert_eq!(drill_tracks.len(), 2);
+        assert_eq!(drill_tracks[0].display_title(), "Song One");
+        assert_eq!(drill_tracks[1].display_title(), "Song Two");
+
         // JSON persistence round-trip
         let json = serde_json::to_string(&lib).unwrap();
         let restored: MusicLibrary = serde_json::from_str(&json).unwrap();
