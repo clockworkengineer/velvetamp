@@ -362,7 +362,7 @@ impl VelvetAmpApp {
                     if let Some(t) = self.controller.playlist().get(idx) {
                         let path = t.path.clone();
                         let fav = t.favorite;
-                        self.library.set_favorite(&path, fav);
+                        self.library_ui.library.set_favorite(&path, fav);
                         self.save_library_async();
                     }
                 }

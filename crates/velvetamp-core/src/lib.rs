@@ -10,8 +10,10 @@ pub mod state;
 pub mod storage;
 pub mod track;
 
-pub use backend::AudioBackend;
-pub use controller::{PlayerController, scan_audio_directory, walk_audio_directory};
+pub use backend::{
+    AudioBackend, AudioDspControl, AudioMetering, AudioTransport, MetadataReader,
+};
+pub use controller::PlayerController;
 pub use dsp::{
     DspSettings, EQ_BAND_FREQS, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, EqualizerSettings,
 };
@@ -21,6 +23,7 @@ pub use m3u::{export_m3u_string, is_m3u_path, load_m3u_file, parse_m3u_str, save
 pub use playlist::{Playlist, PlaylistSortKey, RepeatMode, remap_moved_index};
 pub use session::SessionState;
 pub use state::{AbLoop, AudioLevels, PlaybackState, PlayerCommand, PlayerSnapshot, SleepTimer};
+pub use storage::{JsonFileRepository, Repository, scan_audio_directory, walk_audio_directory};
 pub use track::{
     AudioFormat, SUPPORTED_EXTENSIONS, Track, TrackId, TrackMetadata, cmp_ascii_ci,
     format_duration, format_file_size, is_supported_audio_path,
@@ -39,11 +42,13 @@ mod tests {
         playing: bool,
         position: Duration,
         volume: f32,
+        dsp: DspSettings,
+        levels: AudioLevels,
         finished: bool,
         default_duration: Option<Duration>,
     }
 
-    impl AudioBackend for MockBackend {
+    impl AudioTransport for MockBackend {
         fn load(&mut self, path: &Path) -> CoreResult<Option<Duration>> {
             self.loaded_path = Some(path.to_path_buf());
             self.position = Duration::ZERO;
@@ -84,6 +89,18 @@ mod tests {
 
         fn is_finished(&self) -> bool {
             self.finished
+        }
+    }
+
+    impl AudioDspControl for MockBackend {
+        fn set_dsp(&mut self, settings: DspSettings) {
+            self.dsp = settings;
+        }
+    }
+
+    impl AudioMetering for MockBackend {
+        fn levels(&self) -> AudioLevels {
+            self.levels
         }
     }
 
@@ -429,5 +446,18 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "10k-track upsert + re-upsert + grouping took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn controller_propagates_dsp_commands_to_backend() {
+        let mut ctrl = PlayerController::new(MockBackend::default());
+        ctrl.execute(PlayerCommand::ApplyEqPreset(EqPreset::Rock))
+            .unwrap();
+        ctrl.execute(PlayerCommand::SetBalance(-0.5)).unwrap();
+        ctrl.execute(PlayerCommand::SetSpeed(1.5)).unwrap();
+
+        assert_eq!(ctrl.backend().dsp.eq.preset, EqPreset::Rock);
+        assert!((ctrl.backend().dsp.balance - (-0.5)).abs() < f32::EPSILON);
+        assert!((ctrl.backend().dsp.speed - 1.5).abs() < f32::EPSILON);
     }
 }

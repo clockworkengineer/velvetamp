@@ -173,6 +173,52 @@ impl LibraryScreenCache {
     }
 }
 
+/// Cohesive state owner for the persistent Music Library browser (SRP).
+pub struct LibraryUiState {
+    pub library: MusicLibrary,
+    pub view: LibraryView,
+    pub nav: LibraryNavLevel,
+    nav_history: Vec<LibraryNavLevel>,
+    pub selected_keys: HashSet<String>,
+    pub search_query: String,
+    pub cache: LibraryScreenCache,
+}
+
+impl LibraryUiState {
+    pub fn new(library: MusicLibrary, initial_view: LibraryView) -> Self {
+        Self {
+            library,
+            view: initial_view,
+            nav: LibraryNavLevel::Root,
+            nav_history: Vec::new(),
+            selected_keys: HashSet::new(),
+            search_query: String::new(),
+            cache: LibraryScreenCache::default(),
+        }
+    }
+
+    pub fn navigate_to(&mut self, next: LibraryNavLevel) {
+        self.nav_history.push(self.nav.clone());
+        self.nav = next;
+        self.selected_keys.clear();
+    }
+
+    pub fn navigate_back(&mut self) {
+        if let Some(prev) = self.nav_history.pop() {
+            self.nav = prev;
+        } else {
+            self.nav = LibraryNavLevel::Root;
+        }
+        self.selected_keys.clear();
+    }
+
+    pub fn reset_nav(&mut self) {
+        self.nav = LibraryNavLevel::Root;
+        self.nav_history.clear();
+        self.selected_keys.clear();
+    }
+}
+
 impl VelvetAmpApp {
     pub(crate) fn render_library(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
         // Library toolbar: folder management, rescan, search, stats
@@ -187,7 +233,8 @@ impl VelvetAmpApp {
 
             if ui
                 .add_enabled(
-                    !self.library.watched_folders.is_empty() && self.active_scan.is_none(),
+                    !self.library_ui.library.watched_folders.is_empty()
+                        && self.active_scan.is_none(),
                     Button::new("↻ Rescan"),
                 )
                 .on_hover_text("Rescan watched folders and remove missing files")
@@ -196,9 +243,9 @@ impl VelvetAmpApp {
                 self.rescan_library_folders();
             }
 
-            let folder_count = self.library.watched_folders.len();
+            let folder_count = self.library_ui.library.watched_folders.len();
             ui.menu_button(format!("Folders ({folder_count})"), |ui| {
-                if self.library.watched_folders.is_empty() {
+                if self.library_ui.library.watched_folders.is_empty() {
                     ui.label(
                         RichText::new("No watched folders yet.")
                             .size(12.0)
@@ -206,7 +253,7 @@ impl VelvetAmpApp {
                     );
                 } else {
                     let mut remove_folder: Option<PathBuf> = None;
-                    for folder in &self.library.watched_folders {
+                    for folder in &self.library_ui.library.watched_folders {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(folder.to_string_lossy()).size(11.5));
                             if ui.small_button("✕").clicked() {
@@ -215,7 +262,7 @@ impl VelvetAmpApp {
                         });
                     }
                     if let Some(f) = remove_folder {
-                        self.library.remove_watched_folder(&f);
+                        self.library_ui.library.remove_watched_folder(&f);
                         self.save_library_async();
                     }
                 }
@@ -224,7 +271,7 @@ impl VelvetAmpApp {
             ui.separator();
 
             let search_resp = ui.add(
-                TextEdit::singleline(&mut self.library_search_query)
+                TextEdit::singleline(&mut self.library_ui.search_query)
                     .hint_text("Search artists, albums, tracks (F)...")
                     .desired_width(210.0),
             );
@@ -232,13 +279,15 @@ impl VelvetAmpApp {
                 search_resp.request_focus();
                 self.focus_search_next_frame = false;
             }
-            if !self.library_search_query.is_empty() && ui.small_button("✕").clicked() {
-                self.library_search_query.clear();
+            if !self.library_ui.search_query.is_empty() && ui.small_button("✕").clicked() {
+                self.library_ui.search_query.clear();
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let summary =
-                    format_track_summary(self.library.len(), self.library.total_duration());
+                let summary = format_track_summary(
+                    self.library_ui.library.len(),
+                    self.library_ui.library.total_duration(),
+                );
                 ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
             });
         });
@@ -248,7 +297,7 @@ impl VelvetAmpApp {
         // Organization view pills
         ui.horizontal_wrapped(|ui| {
             for &view in LibraryView::ALL {
-                let selected = self.library_view == view;
+                let selected = self.library_ui.view == view;
                 let fill = toggle_fill(selected, p);
                 if ui
                     .add(
@@ -261,10 +310,10 @@ impl VelvetAmpApp {
                         .min_size(vec2(0.0, 22.0)),
                     )
                     .clicked()
-                    && (self.library_view != view || self.library_nav != LibraryNavLevel::Root)
+                    && (self.library_ui.view != view || self.library_ui.nav != LibraryNavLevel::Root)
                 {
-                    self.library_view = view;
-                    self.reset_library_nav();
+                    self.library_ui.view = view;
+                    self.library_ui.reset_nav();
                 }
             }
         });
@@ -272,343 +321,341 @@ impl VelvetAmpApp {
         ui.add_space(8.0);
 
         card_frame(p, 10).show(ui, |ui| {
-                if self.library.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Your persistent Music Library is empty.\nClick \"+ Music Folder\" or drag and drop folders onto VelvetAmp to build your library.",
-                            )
-                            .color(p.text_muted)
-                            .size(13.5),
-                        );
-                    });
-                    return;
+            if self.library_ui.library.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Your persistent Music Library is empty.\nClick \"+ Music Folder\" or drag and drop folders onto VelvetAmp to build your library.",
+                        )
+                        .color(p.text_muted)
+                        .size(13.5),
+                    );
+                });
+                return;
+            }
+
+            let lib_state = &mut self.library_ui;
+            lib_state.cache.ensure_fresh(
+                &lib_state.library,
+                lib_state.view,
+                &lib_state.nav,
+                &lib_state.search_query,
+            );
+
+            let nav_snapshot = lib_state.nav.clone();
+            let mut nav_back = false;
+            let mut nav_reset = false;
+            let mut nav_to: Option<LibraryNavLevel> = None;
+            let mut play_batch: Option<Vec<Track>> = None;
+            let mut add_batch: Option<(Vec<Track>, bool)> = None;
+            let mut toggle_fav_path: Option<(PathBuf, bool)> = None;
+
+            let visible_len = lib_state.cache.visible_keys.len();
+            let selected_count = lib_state
+                .cache
+                .visible_keys
+                .iter()
+                .filter(|k| lib_state.selected_keys.contains(*k))
+                .count();
+            let all_selected = visible_len > 0 && selected_count == visible_len;
+
+            // Navigation + Breadcrumb + Selection Action Bar
+            ui.horizontal(|ui| {
+                let can_go_back = nav_snapshot != LibraryNavLevel::Root;
+                if ui
+                    .add_enabled(
+                        can_go_back,
+                        Button::new(RichText::new("← Back").strong()).min_size(vec2(64.0, 24.0)),
+                    )
+                    .on_hover_text("Go back to previous level (Backspace / Alt+Left)")
+                    .clicked()
+                {
+                    nav_back = true;
                 }
 
-                // Refresh cached screen data only when library version/view/nav/query changed.
-                self.library_cache.ensure_fresh(
-                    &self.library,
-                    self.library_view,
-                    &self.library_nav,
-                    &self.library_search_query,
-                );
+                ui.separator();
 
-                let nav_snapshot = self.library_nav.clone();
-                let mut nav_back = false;
-                let mut nav_reset = false;
-                let mut nav_to: Option<LibraryNavLevel> = None;
-                let mut play_batch: Option<Vec<Track>> = None;
-                let mut add_batch: Option<(Vec<Track>, bool)> = None;
-                let mut toggle_fav_path: Option<(PathBuf, bool)> = None;
-
-                let visible_len = self.library_cache.visible_keys.len();
-                let selected_count = self
-                    .library_cache
-                    .visible_keys
-                    .iter()
-                    .filter(|k| self.selected_library_keys.contains(*k))
-                    .count();
-                let all_selected = visible_len > 0 && selected_count == visible_len;
-
-                // Navigation + Breadcrumb + Selection Action Bar
-                ui.horizontal(|ui| {
-                    let can_go_back = nav_snapshot != LibraryNavLevel::Root;
+                let root_label = lib_state.view.label();
+                if nav_snapshot == LibraryNavLevel::Root {
+                    ui.label(
+                        RichText::new(root_label)
+                            .strong()
+                            .size(13.5)
+                            .color(p.accent_secondary),
+                    );
+                } else {
                     if ui
-                        .add_enabled(
-                            can_go_back,
-                            Button::new(RichText::new("← Back").strong()).min_size(vec2(64.0, 24.0)),
+                        .add(
+                            egui::Label::new(
+                                RichText::new(root_label)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(p.text_muted),
+                            )
+                            .sense(Sense::click()),
                         )
-                        .on_hover_text("Go back to previous level (Backspace / Alt+Left)")
+                        .on_hover_text("Return to top level")
                         .clicked()
                     {
-                        nav_back = true;
+                        nav_reset = true;
                     }
+                    ui.label(RichText::new("›").color(p.text_muted));
 
-                    ui.separator();
+                    match &nav_snapshot {
+                        LibraryNavLevel::GroupAlbums { group, .. } => {
+                            ui.label(
+                                RichText::new(group)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(p.accent_secondary),
+                            );
+                        }
+                        LibraryNavLevel::AlbumTracks { parent, album } => {
+                            if let Some((pv, pg)) = parent {
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(pg)
+                                                .strong()
+                                                .size(13.0)
+                                                .color(p.text_muted),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("Back to albums")
+                                    .clicked()
+                                {
+                                    nav_to = Some(LibraryNavLevel::GroupAlbums {
+                                        view: *pv,
+                                        group: pg.clone(),
+                                    });
+                                }
+                                ui.label(RichText::new("›").color(p.text_muted));
+                            }
+                            ui.label(
+                                RichText::new(album)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(p.accent_secondary),
+                            );
+                        }
+                        LibraryNavLevel::Root => {}
+                    }
+                }
 
-                    let root_label = self.library_view.label();
-                    if nav_snapshot == LibraryNavLevel::Root {
-                        ui.label(
-                            RichText::new(root_label)
-                                .strong()
-                                .size(13.5)
-                                .color(p.accent_secondary),
-                        );
-                    } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if selected_count > 0 {
+                        if ui.small_button("Clear").clicked() {
+                            lib_state.selected_keys.clear();
+                        }
                         if ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(root_label)
-                                        .strong()
-                                        .size(13.0)
-                                        .color(p.text_muted),
-                                )
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_text("Return to top level")
+                            .small_button(format!("+Q ({selected_count})"))
+                            .on_hover_text("Queue selected items to Play Next")
                             .clicked()
                         {
-                            nav_reset = true;
+                            let batch = lib_state
+                                .cache
+                                .resolve_tracks(&lib_state.library, Some(&lib_state.selected_keys));
+                            add_batch = Some((batch, true));
+                            lib_state.selected_keys.clear();
                         }
-                        ui.label(RichText::new("›").color(p.text_muted));
-
-                        match &nav_snapshot {
-                            LibraryNavLevel::GroupAlbums { group, .. } => {
-                                ui.label(
-                                    RichText::new(group)
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("+ Add Selected ({selected_count})"))
                                         .strong()
-                                        .size(13.5)
-                                        .color(p.accent_secondary),
-                                );
-                            }
-                            LibraryNavLevel::AlbumTracks { parent, album } => {
-                                if let Some((pv, pg)) = parent {
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(pg)
-                                                    .strong()
-                                                    .size(13.0)
-                                                    .color(p.text_muted),
-                                            )
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_text("Back to albums")
-                                        .clicked()
-                                    {
-                                        nav_to = Some(LibraryNavLevel::GroupAlbums {
-                                            view: *pv,
-                                            group: pg.clone(),
-                                        });
-                                    }
-                                    ui.label(RichText::new("›").color(p.text_muted));
-                                }
-                                ui.label(
-                                    RichText::new(album)
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(p.accent_low)
+                                .min_size(vec2(0.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            let batch = lib_state
+                                .cache
+                                .resolve_tracks(&lib_state.library, Some(&lib_state.selected_keys));
+                            add_batch = Some((batch, false));
+                            lib_state.selected_keys.clear();
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("▶ Play Selected ({selected_count})"))
                                         .strong()
-                                        .size(13.5)
-                                        .color(p.accent_secondary),
-                                );
-                            }
-                            LibraryNavLevel::Root => {}
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(p.accent_primary)
+                                .min_size(vec2(0.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            let batch = lib_state
+                                .cache
+                                .resolve_tracks(&lib_state.library, Some(&lib_state.selected_keys));
+                            play_batch = Some(batch);
+                            lib_state.selected_keys.clear();
+                        }
+                    } else if visible_len > 0 {
+                        if ui.small_button("+ Add All").clicked() {
+                            add_batch = Some((
+                                lib_state.cache.resolve_tracks(&lib_state.library, None),
+                                false,
+                            ));
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("▶ Play All")
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(p.accent_primary)
+                                .min_size(vec2(0.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            play_batch =
+                                Some(lib_state.cache.resolve_tracks(&lib_state.library, None));
                         }
                     }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if selected_count > 0 {
-                            if ui.small_button("Clear").clicked() {
-                                self.selected_library_keys.clear();
-                            }
-                            if ui
-                                .small_button(format!("+Q ({selected_count})"))
-                                .on_hover_text("Queue selected items to Play Next")
-                                .clicked()
-                            {
-                                let batch = self
-                                    .library_cache
-                                    .resolve_tracks(&self.library, Some(&self.selected_library_keys));
-                                add_batch = Some((batch, true));
-                                self.selected_library_keys.clear();
-                            }
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(format!("+ Add Selected ({selected_count})"))
-                                            .strong()
-                                            .size(11.5)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(p.accent_low)
-                                    .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                let batch = self
-                                    .library_cache
-                                    .resolve_tracks(&self.library, Some(&self.selected_library_keys));
-                                add_batch = Some((batch, false));
-                                self.selected_library_keys.clear();
-                            }
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(format!("▶ Play Selected ({selected_count})"))
-                                            .strong()
-                                            .size(11.5)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(p.accent_primary)
-                                    .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                let batch = self
-                                    .library_cache
-                                    .resolve_tracks(&self.library, Some(&self.selected_library_keys));
-                                play_batch = Some(batch);
-                                self.selected_library_keys.clear();
-                            }
-                        } else if visible_len > 0 {
-                            if ui.small_button("+ Add All").clicked() {
-                                add_batch = Some((
-                                    self.library_cache.resolve_tracks(&self.library, None),
-                                    false,
-                                ));
-                            }
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("▶ Play All")
-                                            .size(11.5)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(p.accent_primary)
-                                    .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                play_batch =
-                                    Some(self.library_cache.resolve_tracks(&self.library, None));
+                    if visible_len > 0 {
+                        let mut sel_all = all_selected;
+                        if ui.checkbox(&mut sel_all, "Select All").changed() {
+                            if sel_all {
+                                lib_state.selected_keys =
+                                    lib_state.cache.visible_keys.iter().cloned().collect();
+                            } else {
+                                lib_state.selected_keys.clear();
                             }
                         }
-
-                        if visible_len > 0 {
-                            let mut sel_all = all_selected;
-                            if ui.checkbox(&mut sel_all, "Select All").changed() {
-                                if sel_all {
-                                    self.selected_library_keys =
-                                        self.library_cache.visible_keys.iter().cloned().collect();
-                                } else {
-                                    self.selected_library_keys.clear();
-                                }
-                            }
-                        }
-                    });
+                    }
                 });
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                if visible_len == 0 {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("No matching items found.")
-                                .color(p.text_muted)
-                                .size(13.5),
-                        );
-                    });
-                } else {
-                    match &self.library_cache.screen {
-                        CachedLibraryScreen::RootGroups(groups) => {
-                            let icon = match self.library_view {
-                                LibraryView::ByArtist => "🎤",
-                                LibraryView::ByGenre => "🎵",
-                                LibraryView::ByYear => "📅",
-                                _ => "📁",
-                            };
-                            render_virtualized_groups(
-                                ui,
-                                ("velvetamp_lib_root", self.library_view.label()),
-                                groups,
-                                icon,
-                                "Albums ›",
-                                &mut self.selected_library_keys,
-                                p,
-                                |key| {
-                                    self.library
-                                        .query_tracks(
-                                            self.library_view,
-                                            Some(key),
-                                            &self.library_search_query,
-                                        )
-                                        .into_iter()
-                                        .map(LibraryTrack::to_track)
-                                        .collect()
-                                },
-                                |key| {
-                                    nav_to = Some(LibraryNavLevel::GroupAlbums {
-                                        view: self.library_view,
-                                        group: key.to_string(),
-                                    });
-                                },
-                                &mut play_batch,
-                                &mut add_batch,
-                            );
-                        }
-                        CachedLibraryScreen::Albums { parent, albums } => {
-                            let parent_clone = parent.clone();
-                            let parent_ref = parent.as_ref().map(|(v, g)| (*v, g.as_str()));
-                            render_virtualized_groups(
-                                ui,
-                                "velvetamp_lib_albums",
-                                albums,
-                                "💿",
-                                "Tracks ›",
-                                &mut self.selected_library_keys,
-                                p,
-                                |key| {
-                                    self.library
-                                        .tracks_for_album(
-                                            parent_ref,
-                                            key,
-                                            &self.library_search_query,
-                                        )
-                                        .into_iter()
-                                        .map(LibraryTrack::to_track)
-                                        .collect()
-                                },
-                                |key| {
-                                    nav_to = Some(LibraryNavLevel::AlbumTracks {
-                                        parent: parent_clone.clone(),
-                                        album: key.to_string(),
-                                    });
-                                },
-                                &mut play_batch,
-                                &mut add_batch,
-                            );
-                        }
-                        CachedLibraryScreen::TrackIndices(indices) => {
-                            render_virtualized_tracks(
-                                ui,
-                                &self.library,
-                                indices,
-                                &mut self.selected_library_keys,
-                                p,
-                                &mut play_batch,
-                                &mut add_batch,
-                                &mut toggle_fav_path,
-                            );
-                        }
-                    }
-                }
-
-                if nav_reset {
-                    self.reset_library_nav();
-                } else if nav_back {
-                    self.navigate_library_back();
-                } else if let Some(next) = nav_to {
-                    self.navigate_library_to(next);
-                }
-
-                if let Some(batch) = play_batch {
-                    self.play_library_tracks(batch);
-                }
-                if let Some((batch, queue_next)) = add_batch {
-                    let count = batch.len();
-                    self.enqueue_library_tracks(batch, queue_next);
-                    if count > 0 {
-                        self.status_toast = Some(if queue_next {
-                            format!("Queued {count} track(s) to Play Next.")
-                        } else {
-                            format!("Added {count} track(s) to Playlist.")
-                        });
-                    }
-                }
-                if let Some((path, fav)) = toggle_fav_path {
-                    self.sync_favorite_by_path(&path, fav);
-                }
             });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            if visible_len == 0 {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("No matching items found.")
+                            .color(p.text_muted)
+                            .size(13.5),
+                    );
+                });
+            } else {
+                match &lib_state.cache.screen {
+                    CachedLibraryScreen::RootGroups(groups) => {
+                        let icon = match lib_state.view {
+                            LibraryView::ByArtist => "🎤",
+                            LibraryView::ByGenre => "🎵",
+                            LibraryView::ByYear => "📅",
+                            _ => "📁",
+                        };
+                        render_virtualized_groups(
+                            ui,
+                            ("velvetamp_lib_root", lib_state.view.label()),
+                            groups,
+                            icon,
+                            "Albums ›",
+                            &mut lib_state.selected_keys,
+                            p,
+                            |key| {
+                                lib_state
+                                    .library
+                                    .query_tracks(
+                                        lib_state.view,
+                                        Some(key),
+                                        &lib_state.search_query,
+                                    )
+                                    .into_iter()
+                                    .map(LibraryTrack::to_track)
+                                    .collect()
+                            },
+                            |key| {
+                                nav_to = Some(LibraryNavLevel::GroupAlbums {
+                                    view: lib_state.view,
+                                    group: key.to_string(),
+                                });
+                            },
+                            &mut play_batch,
+                            &mut add_batch,
+                        );
+                    }
+                    CachedLibraryScreen::Albums { parent, albums } => {
+                        let parent_clone = parent.clone();
+                        let parent_ref = parent.as_ref().map(|(v, g)| (*v, g.as_str()));
+                        render_virtualized_groups(
+                            ui,
+                            "velvetamp_lib_albums",
+                            albums,
+                            "💿",
+                            "Tracks ›",
+                            &mut lib_state.selected_keys,
+                            p,
+                            |key| {
+                                lib_state
+                                    .library
+                                    .tracks_for_album(parent_ref, key, &lib_state.search_query)
+                                    .into_iter()
+                                    .map(LibraryTrack::to_track)
+                                    .collect()
+                            },
+                            |key| {
+                                nav_to = Some(LibraryNavLevel::AlbumTracks {
+                                    parent: parent_clone.clone(),
+                                    album: key.to_string(),
+                                });
+                            },
+                            &mut play_batch,
+                            &mut add_batch,
+                        );
+                    }
+                    CachedLibraryScreen::TrackIndices(indices) => {
+                        render_virtualized_tracks(
+                            ui,
+                            &lib_state.library,
+                            indices,
+                            &mut lib_state.selected_keys,
+                            p,
+                            &mut play_batch,
+                            &mut add_batch,
+                            &mut toggle_fav_path,
+                        );
+                    }
+                }
+            }
+
+            if nav_reset {
+                self.library_ui.reset_nav();
+            } else if nav_back {
+                self.library_ui.navigate_back();
+            } else if let Some(next) = nav_to {
+                self.library_ui.navigate_to(next);
+            }
+
+            if let Some(batch) = play_batch {
+                self.play_library_tracks(batch);
+            }
+            if let Some((batch, queue_next)) = add_batch {
+                let count = batch.len();
+                self.enqueue_library_tracks(batch, queue_next);
+                if count > 0 {
+                    self.status_toast = Some(if queue_next {
+                        format!("Queued {count} track(s) to Play Next.")
+                    } else {
+                        format!("Added {count} track(s) to Playlist.")
+                    });
+                }
+            }
+            if let Some((path, fav)) = toggle_fav_path {
+                self.sync_favorite_by_path(&path, fav);
+            }
+        });
     }
 }
 

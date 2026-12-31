@@ -1,3 +1,4 @@
+pub mod cover;
 pub mod deck;
 pub mod eq;
 pub mod library;

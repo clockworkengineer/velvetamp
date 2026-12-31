@@ -5,7 +5,7 @@ pub mod meter;
 
 pub use dsp::{DspSource, SharedDspState};
 pub use engine::RodioBackend;
-pub use metadata::{CoverArt, extract_cover_art, read_track_from_path};
+pub use metadata::{CoverArt, LoftyMetadataReader, extract_cover_art, read_track_from_path};
 
 #[cfg(test)]
 mod tests {

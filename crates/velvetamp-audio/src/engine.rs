@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
-use velvetamp_core::{AudioBackend, AudioLevels, CoreError, CoreResult, DspSettings};
+use velvetamp_core::{
+    AudioDspControl, AudioLevels, AudioMetering, AudioTransport, CoreError, CoreResult, DspSettings,
+};
 
 use crate::dsp::{DspSource, SharedDspState};
 use crate::meter::MeteringSource;
@@ -68,7 +70,7 @@ impl Default for RodioBackend {
     }
 }
 
-impl AudioBackend for RodioBackend {
+impl AudioTransport for RodioBackend {
     fn load(&mut self, path: &Path) -> CoreResult<Option<Duration>> {
         let file = File::open(path)?;
         let decoder = Decoder::new(BufReader::new(file))
@@ -143,16 +145,6 @@ impl AudioBackend for RodioBackend {
         }
     }
 
-    fn set_dsp(&mut self, settings: DspSettings) {
-        if let Ok(mut guard) = self.dsp.lock() {
-            guard.settings = settings;
-            guard.version = guard.version.wrapping_add(1);
-        }
-        if let Some(sink) = &self.sink {
-            sink.set_speed(settings.speed.clamp(0.5, 2.0));
-        }
-    }
-
     fn position(&self) -> Duration {
         self.sink
             .as_ref()
@@ -163,7 +155,21 @@ impl AudioBackend for RodioBackend {
     fn is_finished(&self) -> bool {
         self.has_loaded && self.sink.as_ref().is_none_or(Sink::empty)
     }
+}
 
+impl AudioDspControl for RodioBackend {
+    fn set_dsp(&mut self, settings: DspSettings) {
+        if let Ok(mut guard) = self.dsp.lock() {
+            guard.settings = settings;
+            guard.version = guard.version.wrapping_add(1);
+        }
+        if let Some(sink) = &self.sink {
+            sink.set_speed(settings.speed.clamp(0.5, 2.0));
+        }
+    }
+}
+
+impl AudioMetering for RodioBackend {
     fn levels(&self) -> AudioLevels {
         self.levels.lock().map(|g| *g).unwrap_or_default()
     }

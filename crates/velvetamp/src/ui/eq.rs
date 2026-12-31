@@ -1,202 +1,196 @@
 use eframe::egui::{self, Align, ComboBox, Layout, RichText, Slider};
-use velvetamp_core::{EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlayerCommand, PlayerSnapshot};
+use velvetamp_core::{DspSettings, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlayerCommand};
 
-use crate::app::VelvetAmpApp;
 use crate::theme::ThemePalette;
 use crate::ui::card_frame;
 
-impl VelvetAmpApp {
-    pub(crate) fn render_eq_drawer(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: &PlayerSnapshot,
-        p: ThemePalette,
-    ) {
-        card_frame(p, 12).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("10-BAND GRAPHIC EQUALIZER & DSP")
-                            .strong()
-                            .size(12.0)
-                            .color(p.accent_secondary),
-                    );
-                    ui.add_space(8.0);
+/// Pure EQ & DSP drawer renderer taking only the narrow DSP slice it needs (ISP).
+/// Returns any `PlayerCommand`s emitted by user interaction.
+pub fn render_eq_drawer(
+    ui: &mut egui::Ui,
+    dsp: &DspSettings,
+    show_eq_drawer: &mut bool,
+    p: ThemePalette,
+) -> Vec<PlayerCommand> {
+    let mut commands = Vec::new();
 
-                    let mut eq_enabled = snap.dsp.eq.enabled;
-                    if ui.checkbox(&mut eq_enabled, "Enable EQ").changed() {
-                        let _ = self
-                            .controller
-                            .execute(PlayerCommand::SetEqEnabled(eq_enabled));
-                    }
+    card_frame(p, 12).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("10-BAND GRAPHIC EQUALIZER & DSP")
+                    .strong()
+                    .size(12.0)
+                    .color(p.accent_secondary),
+            );
+            ui.add_space(8.0);
 
-                    ui.add_space(8.0);
+            let mut eq_enabled = dsp.eq.enabled;
+            if ui.checkbox(&mut eq_enabled, "Enable EQ").changed() {
+                commands.push(PlayerCommand::SetEqEnabled(eq_enabled));
+            }
 
-                    ComboBox::from_id_salt("velvetamp_eq_preset")
-                        .selected_text(snap.dsp.eq.preset.label())
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for &preset in EqPreset::ALL_BUILTINS {
-                                if ui
-                                    .selectable_label(snap.dsp.eq.preset == preset, preset.label())
-                                    .clicked()
-                                {
-                                    let _ = self
-                                        .controller
-                                        .execute(PlayerCommand::ApplyEqPreset(preset));
-                                }
-                            }
-                        });
+            ui.add_space(8.0);
 
-                    if ui.small_button("Reset Flat").clicked() {
-                        let _ = self
-                            .controller
-                            .execute(PlayerCommand::ApplyEqPreset(EqPreset::Flat));
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
-                            self.show_eq_drawer = false;
+            ComboBox::from_id_salt("velvetamp_eq_preset")
+                .selected_text(dsp.eq.preset.label())
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for &preset in EqPreset::ALL_BUILTINS {
+                        if ui
+                            .selectable_label(dsp.eq.preset == preset, preset.label())
+                            .clicked()
+                        {
+                            commands.push(PlayerCommand::ApplyEqPreset(preset));
                         }
-                    });
+                    }
                 });
 
-                ui.add_space(8.0);
+            if ui.small_button("Reset Flat").clicked() {
+                commands.push(PlayerCommand::ApplyEqPreset(EqPreset::Flat));
+            }
 
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("✕").clicked() {
+                    *show_eq_drawer = false;
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 82.0;
+
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!("{:+.0}", dsp.eq.preamp_db))
+                        .monospace()
+                        .size(10.0)
+                        .color(p.accent_secondary),
+                );
+                let mut preamp = dsp.eq.preamp_db;
+                if ui
+                    .add_enabled(
+                        dsp.eq.enabled,
+                        Slider::new(&mut preamp, EQ_MIN_DB..=EQ_MAX_DB)
+                            .vertical()
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    commands.push(PlayerCommand::SetEqPreamp(preamp));
+                }
+                ui.label(
+                    RichText::new("PRE")
+                        .monospace()
+                        .strong()
+                        .size(10.0)
+                        .color(p.accent_secondary),
+                );
+            });
+
+            ui.separator();
+
+            for (i, &label) in EQ_BAND_LABELS.iter().enumerate() {
+                ui.vertical_centered(|ui| {
+                    let val = dsp.eq.bands_db[i];
+                    ui.label(
+                        RichText::new(format!("{val:+.0}"))
+                            .monospace()
+                            .size(10.0)
+                            .color(if val.abs() > 0.2 {
+                                p.accent_primary
+                            } else {
+                                p.text_muted
+                            }),
+                    );
+                    let mut gain = val;
+                    if ui
+                        .add_enabled(
+                            dsp.eq.enabled,
+                            Slider::new(&mut gain, EQ_MIN_DB..=EQ_MAX_DB)
+                                .vertical()
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        commands.push(PlayerCommand::SetEqBand {
+                            band: i,
+                            gain_db: gain,
+                        });
+                    }
+                    ui.label(
+                        RichText::new(label)
+                            .monospace()
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                });
+            }
+
+            ui.separator();
+
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("STEREO BALANCE")
+                        .strong()
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = 82.0;
-
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:+.0}", snap.dsp.eq.preamp_db))
-                                .monospace()
-                                .size(10.0)
-                                .color(p.accent_secondary),
-                        );
-                        let mut preamp = snap.dsp.eq.preamp_db;
+                    ui.label(RichText::new("L").monospace().size(10.5).color(p.text_muted));
+                    let mut bal = dsp.balance;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = 96.0;
                         if ui
-                            .add_enabled(
-                                snap.dsp.eq.enabled,
-                                Slider::new(&mut preamp, EQ_MIN_DB..=EQ_MAX_DB)
-                                    .vertical()
-                                    .show_value(false),
-                            )
+                            .add(Slider::new(&mut bal, -1.0..=1.0).show_value(false))
                             .changed()
                         {
-                            let _ = self.controller.execute(PlayerCommand::SetEqPreamp(preamp));
+                            commands.push(PlayerCommand::SetBalance(bal));
                         }
-                        ui.label(
-                            RichText::new("PRE")
-                                .monospace()
-                                .strong()
-                                .size(10.0)
-                                .color(p.accent_secondary),
-                        );
                     });
-
-                    ui.separator();
-
-                    for (i, &label) in EQ_BAND_LABELS.iter().enumerate() {
-                        ui.vertical_centered(|ui| {
-                            let val = snap.dsp.eq.bands_db[i];
-                            ui.label(
-                                RichText::new(format!("{val:+.0}"))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(if val.abs() > 0.2 {
-                                        p.accent_primary
-                                    } else {
-                                        p.text_muted
-                                    }),
-                            );
-                            let mut gain = val;
-                            if ui
-                                .add_enabled(
-                                    snap.dsp.eq.enabled,
-                                    Slider::new(&mut gain, EQ_MIN_DB..=EQ_MAX_DB)
-                                        .vertical()
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                let _ = self.controller.execute(PlayerCommand::SetEqBand {
-                                    band: i,
-                                    gain_db: gain,
-                                });
-                            }
-                            ui.label(
-                                RichText::new(label)
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(p.text_muted),
-                            );
-                        });
+                    ui.label(RichText::new("R").monospace().size(10.5).color(p.text_muted));
+                    if ui
+                        .small_button("C")
+                        .on_hover_text("Center balance")
+                        .clicked()
+                    {
+                        commands.push(PlayerCommand::SetBalance(0.0));
                     }
+                });
 
-                    ui.separator();
+                ui.add_space(6.0);
 
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("STEREO BALANCE")
-                                .strong()
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("L").monospace().size(10.5).color(p.text_muted));
-                            let mut bal = snap.dsp.balance;
-                            ui.scope(|ui| {
-                                ui.spacing_mut().slider_width = 96.0;
-                                if ui
-                                    .add(Slider::new(&mut bal, -1.0..=1.0).show_value(false))
-                                    .changed()
-                                {
-                                    let _ =
-                                        self.controller.execute(PlayerCommand::SetBalance(bal));
-                                }
-                            });
-                            ui.label(RichText::new("R").monospace().size(10.5).color(p.text_muted));
-                            if ui
-                                .small_button("C")
-                                .on_hover_text("Center balance")
-                                .clicked()
-                            {
-                                let _ = self.controller.execute(PlayerCommand::SetBalance(0.0));
-                            }
-                        });
-
-                        ui.add_space(6.0);
-
-                        ui.label(
-                            RichText::new(format!("PLAYBACK SPEED ({:.2}x)", snap.dsp.speed))
-                                .strong()
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
-                        let mut speed = snap.dsp.speed;
-                        ui.scope(|ui| {
-                            ui.spacing_mut().slider_width = 136.0;
-                            if ui
-                                .add(
-                                    Slider::new(&mut speed, 0.5..=2.0)
-                                        .step_by(0.05)
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                let _ = self.controller.execute(PlayerCommand::SetSpeed(speed));
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            for preset_spd in [0.75_f32, 1.0, 1.25, 1.5] {
-                                if ui.small_button(format!("{preset_spd}x")).clicked() {
-                                    let _ = self
-                                        .controller
-                                        .execute(PlayerCommand::SetSpeed(preset_spd));
-                                }
-                            }
-                        });
-                    });
+                ui.label(
+                    RichText::new(format!("PLAYBACK SPEED ({:.2}x)", dsp.speed))
+                        .strong()
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                let mut speed = dsp.speed;
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 136.0;
+                    if ui
+                        .add(
+                            Slider::new(&mut speed, 0.5..=2.0)
+                                .step_by(0.05)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        commands.push(PlayerCommand::SetSpeed(speed));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for preset_spd in [0.75_f32, 1.0, 1.25, 1.5] {
+                        if ui.small_button(format!("{preset_spd}x")).clicked() {
+                            commands.push(PlayerCommand::SetSpeed(preset_spd));
+                        }
+                    }
                 });
             });
-    }
+        });
+    });
+
+    commands
 }

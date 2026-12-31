@@ -1,5 +1,3 @@
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backend::AudioBackend;
@@ -7,7 +5,7 @@ use crate::dsp::DspSettings;
 use crate::error::CoreResult;
 use crate::playlist::{Playlist, PlaylistSortKey, remap_moved_index};
 use crate::state::{AbLoop, AudioLevels, PlaybackState, PlayerCommand, PlayerSnapshot, SleepTimer};
-use crate::track::{Track, is_supported_audio_path};
+use crate::track::Track;
 
 /// Threshold after which pressing "Previous" restarts the current track instead of
 /// jumping to the previous track in the playlist.
@@ -449,44 +447,5 @@ impl<B: AudioBackend> PlayerController<B> {
     fn apply_effective_volume(&mut self) {
         let effective = if self.muted { 0.0 } else { self.volume };
         self.backend.set_volume(effective);
-    }
-}
-
-/// Recursively collects supported audio files from a directory, sorted lexicographically.
-pub fn scan_audio_directory(dir: &Path) -> CoreResult<Vec<PathBuf>> {
-    let mut results = Vec::new();
-    let _ = fs::read_dir(dir)?;
-    walk_audio_directory(dir, &mut results, &|| false, &mut |_, _| {});
-    results.sort();
-    Ok(results)
-}
-
-/// Shared recursive directory walker for supported audio files with cancellation and progress hooks.
-pub fn walk_audio_directory(
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    should_stop: &dyn Fn() -> bool,
-    on_progress: &mut impl FnMut(&Path, usize),
-) {
-    if should_stop() {
-        return;
-    }
-    on_progress(dir, out.len());
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if should_stop() {
-            return;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            walk_audio_directory(&path, out, should_stop, on_progress);
-        } else if path.is_file() && is_supported_audio_path(&path) {
-            out.push(path);
-            if out.len().is_multiple_of(16) {
-                on_progress(dir, out.len());
-            }
-        }
     }
 }

@@ -4,11 +4,10 @@ use std::time::Duration;
 use crate::dsp::DspSettings;
 use crate::error::CoreResult;
 use crate::state::AudioLevels;
+use crate::track::Track;
 
-/// Abstraction over the audio decoding and output engine.
-///
-/// Implemented by `velvetamp-audio` for real playback and by mocks in unit tests.
-pub trait AudioBackend {
+/// Core audio transport contract (load, play/pause/stop, seek, volume, position).
+pub trait AudioTransport {
     /// Loads a track from disk and prepares it for playback (paused or stopped).
     /// Returns the decoded duration if known.
     fn load(&mut self, path: &Path) -> CoreResult<Option<Duration>>;
@@ -28,17 +27,31 @@ pub trait AudioBackend {
     /// Sets linear output gain in `[0.0, 1.0]`.
     fn set_volume(&mut self, volume: f32);
 
-    /// Updates real-time DSP settings (10-band EQ, preamp, balance, speed).
-    fn set_dsp(&mut self, _settings: DspSettings) {}
-
     /// Returns the current playback position.
     fn position(&self) -> Duration;
 
     /// Returns `true` when the currently loaded track has reached its end.
     fn is_finished(&self) -> bool;
+}
 
-    /// Returns live audio levels / FFT spectrum / oscilloscope waveform for visualization.
+/// Segregated DSP control contract (10-band EQ, preamp, balance, playback speed).
+pub trait AudioDspControl {
+    fn set_dsp(&mut self, _settings: DspSettings) {}
+}
+
+/// Segregated real-time audio metering contract for UI visualizers.
+pub trait AudioMetering {
     fn levels(&self) -> AudioLevels {
         AudioLevels::default()
     }
+}
+
+/// Full audio backend capability composed from segregated transport, DSP, and metering traits.
+pub trait AudioBackend: AudioTransport + AudioDspControl + AudioMetering {}
+
+impl<T: AudioTransport + AudioDspControl + AudioMetering> AudioBackend for T {}
+
+/// Abstraction for extracting tag and stream metadata from an audio file (DIP).
+pub trait MetadataReader: Send + Sync {
+    fn read_track(&self, path: &Path) -> Track;
 }

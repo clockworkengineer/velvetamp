@@ -1,46 +1,29 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Button, Color32, ColorImage, Frame, Key, Layout, Margin, ProgressBar, RichText,
-    TextureHandle, TextureOptions, ViewportCommand, vec2,
+    self, Align, Button, Color32, Frame, Key, Layout, Margin, ProgressBar, RichText, vec2,
 };
-use velvetamp_audio::{RodioBackend, extract_cover_art, read_track_from_path};
+use velvetamp_audio::{LoftyMetadataReader, RodioBackend};
 use velvetamp_core::{
-    LibraryView, MusicLibrary, PlaybackState, PlayerCommand, PlayerController, PlayerSnapshot,
-    SUPPORTED_EXTENSIONS, SessionState, Track, TrackId, is_m3u_path, is_supported_audio_path,
-    load_m3u_file, save_m3u_file,
+    JsonFileRepository, MetadataReader, MusicLibrary, PlaybackState, PlayerCommand,
+    PlayerController, Repository, SUPPORTED_EXTENSIONS, SessionState, Track, TrackId, is_m3u_path,
+    is_supported_audio_path, load_m3u_file, save_m3u_file,
 };
 
 use crate::scanner::{ActiveScan, BackgroundLibrarySaver, ScanEvent, spawn_folder_scan};
 use crate::theme::{ThemeId, apply_theme};
-use crate::ui::library::{LibraryNavLevel, LibraryScreenCache};
+use crate::ui::cover::CoverArtCache;
+use crate::ui::eq::render_eq_drawer;
+use crate::ui::library::{LibraryNavLevel, LibraryUiState};
+use crate::ui::modals::{render_shortcuts_modal, render_track_inspector_modal};
 use crate::ui::playlist::PlaylistFilterCache;
 use crate::ui::{banner_frame, toggle_fill};
 use crate::visualizer::VisualizerMode;
-
-pub const DEFAULT_FULL_WINDOW_SIZE: [f32; 2] = [860.0, 680.0];
-pub const MIN_FULL_WINDOW_SIZE: [f32; 2] = [640.0, 320.0];
-pub const MINI_WINDOW_WIDTH: f32 = 680.0;
-pub const MINI_WINDOW_HEIGHT: f32 = 272.0;
-pub const MINI_WINDOW_EQ_HEIGHT: f32 = 468.0;
-
-pub fn is_valid_window_pos([x, y]: [f32; 2]) -> bool {
-    x.is_finite() && y.is_finite() && x > -4000.0 && y > -4000.0
-}
-
-pub fn mini_window_size(eq_open: bool) -> [f32; 2] {
-    [
-        MINI_WINDOW_WIDTH,
-        if eq_open {
-            MINI_WINDOW_EQ_HEIGHT
-        } else {
-            MINI_WINDOW_HEIGHT
-        },
-    ]
-}
+use crate::window::WindowManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MainTab {
@@ -67,16 +50,13 @@ impl MainTab {
 
 pub struct VelvetAmpApp {
     pub(crate) controller: PlayerController<RodioBackend>,
-    pub(crate) library: MusicLibrary,
+    metadata_reader: Arc<dyn MetadataReader>,
+    pub(crate) library_ui: LibraryUiState,
     library_saver: BackgroundLibrarySaver,
-    pub(crate) active_tab: MainTab,
-    pub(crate) library_view: LibraryView,
-    pub(crate) library_nav: LibraryNavLevel,
-    library_nav_history: Vec<LibraryNavLevel>,
-    pub(crate) selected_library_keys: HashSet<String>,
-    pub(crate) library_search_query: String,
-    pub(crate) library_cache: LibraryScreenCache,
+    pub(crate) window: WindowManager,
+    pub(crate) cover_cache: CoverArtCache,
     pub(crate) playlist_cache: PlaylistFilterCache,
+    pub(crate) active_tab: MainTab,
     pub(crate) active_scan: Option<ActiveScan>,
     pub(crate) search_query: String,
     pub(crate) favorites_only: bool,
@@ -86,18 +66,10 @@ pub struct VelvetAmpApp {
     pub(crate) visualizer_mode: VisualizerMode,
     pub(crate) show_eq_drawer: bool,
     pub(crate) show_remaining_time: bool,
-    pub(crate) compact_mode: bool,
-    saved_full_window_size: [f32; 2],
-    saved_window_pos: Option<[f32; 2]>,
-    saved_full_maximized: bool,
-    applied_window_mode: Option<(bool, bool)>,
     pub(crate) show_shortcuts_modal: bool,
     pub(crate) inspector_track_idx: Option<usize>,
     pub(crate) status_toast: Option<String>,
-    last_window_title: String,
     last_played_track_id: Option<TrackId>,
-    cover_cache_track_id: Option<TrackId>,
-    pub(crate) cover_texture: Option<TextureHandle>,
     pub(crate) focus_search_next_frame: bool,
 }
 
@@ -105,72 +77,45 @@ impl VelvetAmpApp {
     pub fn new(initial_paths: Vec<PathBuf>) -> Self {
         let backend = RodioBackend::new();
         let mut controller = PlayerController::new(backend);
+        let metadata_reader: Arc<dyn MetadataReader> = Arc::new(LoftyMetadataReader);
 
-        let mut theme_id = ThemeId::VelvetMidnight;
-        let mut visualizer_mode = VisualizerMode::Spectrum;
-        let mut show_remaining_time = false;
-        let mut show_eq_drawer = false;
-        let mut compact_mode = false;
-        let mut saved_full_window_size = DEFAULT_FULL_WINDOW_SIZE;
-        let mut saved_window_pos = None;
-        let mut saved_full_maximized = false;
-        let mut active_tab = MainTab::Playlist;
-        let mut library_view = LibraryView::ByArtist;
-        let mut restored_favorites: HashSet<PathBuf> = HashSet::new();
-        let mut restored_paths: Vec<PathBuf> = Vec::new();
-        let mut restored_index: Option<usize> = None;
-
-        let library_path = MusicLibrary::default_path();
-        let library = library_path
-            .as_deref()
-            .and_then(|p| MusicLibrary::load_from_path(p).ok())
+        let library_repo: Option<Box<dyn Repository<MusicLibrary>>> = MusicLibrary::default_path()
+            .map(|p| Box::new(JsonFileRepository::new(p, "library")) as Box<dyn Repository<_>>);
+        let library = library_repo
+            .as_ref()
+            .and_then(|r| r.load().ok())
             .unwrap_or_default();
 
-        if let Some(path) = SessionState::default_path()
-            && let Ok(session) = SessionState::load_from_path(&path)
-        {
-            let _ = controller.execute(PlayerCommand::SetVolume(session.volume));
-            if session.muted {
-                let _ = controller.execute(PlayerCommand::ToggleMute);
-            }
-            let _ = controller.execute(PlayerCommand::SetRepeat(session.repeat));
-            if session.shuffle {
-                let _ = controller.execute(PlayerCommand::ToggleShuffle);
-            }
-            let _ = controller.execute(PlayerCommand::SetDsp(session.dsp));
+        let session = SessionState::default_path()
+            .and_then(|p| SessionState::load_from_path(&p).ok())
+            .unwrap_or_default();
 
-            theme_id = ThemeId::from_id_str(&session.theme_id);
-            visualizer_mode = VisualizerMode::from_id_str(&session.visualizer_mode);
-            show_remaining_time = session.show_remaining_time;
-            show_eq_drawer = session.show_eq_drawer;
-            compact_mode = session.compact_mode;
-            if let Some([w, h]) = session.window_size {
-                saved_full_window_size = [
-                    w.max(MIN_FULL_WINDOW_SIZE[0]),
-                    h.max(MIN_FULL_WINDOW_SIZE[1]),
-                ];
-            }
-            saved_window_pos = session.window_pos;
-            saved_full_maximized = session.window_maximized;
-            active_tab = MainTab::from_id_str(&session.active_tab);
-            library_view = session.library_view;
-            restored_favorites = session.favorite_paths.into_iter().collect();
-            restored_paths = session.playlist_paths;
-            restored_index = session.current_index;
+        let _ = controller.execute(PlayerCommand::SetVolume(session.volume));
+        if session.muted {
+            let _ = controller.execute(PlayerCommand::ToggleMute);
         }
+        let _ = controller.execute(PlayerCommand::SetRepeat(session.repeat));
+        if session.shuffle {
+            let _ = controller.execute(PlayerCommand::ToggleShuffle);
+        }
+        let _ = controller.execute(PlayerCommand::SetDsp(session.dsp));
+
+        let theme_id = ThemeId::from_id_str(&session.theme_id);
+        let visualizer_mode = VisualizerMode::from_id_str(&session.visualizer_mode);
+        let active_tab = MainTab::from_id_str(&session.active_tab);
+        let window = WindowManager::from_session(&session);
+        let library_ui = LibraryUiState::new(library, session.library_view);
+        let restored_favorites: HashSet<PathBuf> = session.favorite_paths.into_iter().collect();
 
         let mut app = Self {
             controller,
-            library,
-            library_saver: BackgroundLibrarySaver::new(library_path),
-            active_tab,
-            library_view,
-            library_nav: LibraryNavLevel::Root,
-            library_nav_history: Vec::new(),
-            selected_library_keys: HashSet::new(),
-            library_search_query: String::new(),
-            library_cache: LibraryScreenCache::default(),
+            metadata_reader,
+            library_ui,
+            library_saver: BackgroundLibrarySaver::new(library_repo),
+            window,
+            cover_cache: CoverArtCache::default(),
             playlist_cache: PlaylistFilterCache::default(),
+            active_tab,
             active_scan: None,
             search_query: String::new(),
             favorites_only: false,
@@ -178,35 +123,33 @@ impl VelvetAmpApp {
             theme_id,
             applied_theme: None,
             visualizer_mode,
-            show_eq_drawer,
-            show_remaining_time,
-            compact_mode,
-            saved_full_window_size,
-            saved_window_pos,
-            saved_full_maximized,
-            applied_window_mode: Some((compact_mode, show_eq_drawer)),
+            show_eq_drawer: session.show_eq_drawer,
+            show_remaining_time: session.show_remaining_time,
             show_shortcuts_modal: false,
             inspector_track_idx: None,
             status_toast: None,
-            last_window_title: String::from("VelvetAmp"),
             last_played_track_id: None,
-            cover_cache_track_id: None,
-            cover_texture: None,
             focus_search_next_frame: false,
         };
 
         if !initial_paths.is_empty() {
             app.ingest_paths(&initial_paths, true);
-        } else if !restored_paths.is_empty() {
-            let existing: Vec<PathBuf> = restored_paths.into_iter().filter(|p| p.exists()).collect();
+        } else if !session.playlist_paths.is_empty() {
+            let existing: Vec<PathBuf> = session
+                .playlist_paths
+                .into_iter()
+                .filter(|p| p.exists())
+                .collect();
             let mut restored_tracks = Vec::with_capacity(existing.len());
             for p in existing {
-                let mut track = if let Some(lib_track) = app.library.get_by_path(&p) {
+                let mut track = if let Some(lib_track) = app.library_ui.library.get_by_path(&p) {
                     lib_track.to_track()
                 } else {
-                    read_track_from_path(&p)
+                    app.metadata_reader.read_track(&p)
                 };
-                if restored_favorites.contains(&track.path) || app.library.is_favorite(&track.path) {
+                if restored_favorites.contains(&track.path)
+                    || app.library_ui.library.is_favorite(&track.path)
+                {
                     track.favorite = true;
                 }
                 restored_tracks.push(track);
@@ -214,7 +157,7 @@ impl VelvetAmpApp {
             if !restored_tracks.is_empty() {
                 app.controller.add_tracks(restored_tracks);
             }
-            if let Some(idx) = restored_index
+            if let Some(idx) = session.current_index
                 && idx < app.controller.playlist().len()
             {
                 let _ = app.controller.playlist_mut().select(idx);
@@ -225,12 +168,12 @@ impl VelvetAmpApp {
     }
 
     pub(crate) fn save_library_async(&self) {
-        self.library_saver.enqueue(&self.library);
+        self.library_saver.enqueue(&self.library_ui.library);
     }
 
     fn save_session_sync(&self) {
         if let Some(path) = MusicLibrary::default_path() {
-            let _ = self.library.save_to_path(&path);
+            let _ = self.library_ui.library.save_to_path(&path);
         }
         let Some(path) = SessionState::default_path() else {
             return;
@@ -245,12 +188,12 @@ impl VelvetAmpApp {
             visualizer_mode: self.visualizer_mode.id_str().to_string(),
             show_remaining_time: self.show_remaining_time,
             show_eq_drawer: self.show_eq_drawer,
-            compact_mode: self.compact_mode,
-            window_size: Some(self.saved_full_window_size),
-            window_pos: self.saved_window_pos,
-            window_maximized: self.saved_full_maximized,
+            compact_mode: self.window.compact_mode,
+            window_size: Some(self.window.saved_full_size),
+            window_pos: self.window.saved_pos,
+            window_maximized: self.window.saved_full_maximized,
             active_tab: self.active_tab.id_str().to_string(),
-            library_view: self.library_view,
+            library_view: self.library_ui.view,
             playlist_paths: self
                 .controller
                 .playlist()
@@ -278,28 +221,28 @@ impl VelvetAmpApp {
 
         for path in paths {
             if path.is_dir() {
-                self.library.add_watched_folder(path.clone());
+                self.library_ui.library.add_watched_folder(path.clone());
                 folders_to_scan.push(path.clone());
             } else if path.is_file() && is_m3u_path(path) {
                 if let Ok(entries) = load_m3u_file(path) {
                     for entry in entries {
                         if entry.is_file() && is_supported_audio_path(&entry) {
-                            loaded_tracks.push(read_track_from_path(&entry));
+                            loaded_tracks.push(self.metadata_reader.read_track(&entry));
                         }
                     }
                 }
             } else if path.is_file() && is_supported_audio_path(path) {
-                loaded_tracks.push(read_track_from_path(path));
+                loaded_tracks.push(self.metadata_reader.read_track(path));
             }
         }
 
         if !loaded_tracks.is_empty() {
             for track in &mut loaded_tracks {
-                if self.library.is_favorite(&track.path) {
+                if self.library_ui.library.is_favorite(&track.path) {
                     track.favorite = true;
                 }
             }
-            self.library.upsert_tracks(loaded_tracks.iter());
+            self.library_ui.library.upsert_tracks(loaded_tracks.iter());
             self.save_library_async();
 
             self.controller.add_tracks(loaded_tracks);
@@ -330,6 +273,7 @@ impl VelvetAmpApp {
         }
         self.active_scan = Some(spawn_folder_scan(
             folders,
+            Arc::clone(&self.metadata_reader),
             prune_missing,
             add_to_playlist,
             autoplay_if_idle,
@@ -384,14 +328,14 @@ impl VelvetAmpApp {
         {
             self.active_scan = None;
             for track in &mut tracks {
-                if self.library.is_favorite(&track.path) {
+                if self.library_ui.library.is_favorite(&track.path) {
                     track.favorite = true;
                 }
             }
             let scanned_count = tracks.len();
-            let added = self.library.upsert_tracks(tracks.iter());
+            let added = self.library_ui.library.upsert_tracks(tracks.iter());
             let removed = if prune_missing && !cancelled {
-                self.library.prune_missing()
+                self.library_ui.library.prune_missing()
             } else {
                 0
             };
@@ -412,7 +356,7 @@ impl VelvetAmpApp {
             } else if prune_missing {
                 format!(
                     "Library synced: {} total ({added} added, {removed} removed).",
-                    self.library.len()
+                    self.library_ui.library.len()
                 )
             } else {
                 format!(
@@ -428,7 +372,7 @@ impl VelvetAmpApp {
             .set_title("Add Music Folder to Persistent Library")
             .pick_folder()
         {
-            self.library.add_watched_folder(folder.clone());
+            self.library_ui.library.add_watched_folder(folder.clone());
             self.save_library_async();
             self.start_folder_scan(vec![folder], false, false, false);
         }
@@ -439,7 +383,7 @@ impl VelvetAmpApp {
     }
 
     pub(crate) fn rescan_library_folders(&mut self) {
-        let folders = self.library.watched_folders.clone();
+        let folders = self.library_ui.library.watched_folders.clone();
         if !folders.is_empty() {
             self.start_folder_scan(folders, true, false, false);
         }
@@ -471,7 +415,7 @@ impl VelvetAmpApp {
     }
 
     pub(crate) fn sync_favorite_by_path(&mut self, path: &Path, fav: bool) {
-        self.library.set_favorite(path, fav);
+        self.library_ui.library.set_favorite(path, fav);
         for idx in 0..self.controller.playlist().len() {
             if let Some(t) = self.controller.playlist_mut().get_mut(idx)
                 && t.path == path
@@ -480,27 +424,6 @@ impl VelvetAmpApp {
             }
         }
         self.save_library_async();
-    }
-
-    pub(crate) fn navigate_library_to(&mut self, next: LibraryNavLevel) {
-        self.library_nav_history.push(self.library_nav.clone());
-        self.library_nav = next;
-        self.selected_library_keys.clear();
-    }
-
-    pub(crate) fn navigate_library_back(&mut self) {
-        if let Some(prev) = self.library_nav_history.pop() {
-            self.library_nav = prev;
-        } else {
-            self.library_nav = LibraryNavLevel::Root;
-        }
-        self.selected_library_keys.clear();
-    }
-
-    pub(crate) fn reset_library_nav(&mut self) {
-        self.library_nav = LibraryNavLevel::Root;
-        self.library_nav_history.clear();
-        self.selected_library_keys.clear();
     }
 
     #[cfg(not(target_os = "android"))]
@@ -611,115 +534,6 @@ impl VelvetAmpApp {
         }
     }
 
-    fn refresh_cover_art(&mut self, ctx: &egui::Context) {
-        let current = self
-            .controller
-            .playlist()
-            .current_track()
-            .map(|t| (t.id, t.path.clone()));
-
-        match current {
-            None => {
-                self.cover_cache_track_id = None;
-                self.cover_texture = None;
-            }
-            Some((id, path)) if self.cover_cache_track_id != Some(id) => {
-                self.cover_cache_track_id = Some(id);
-                self.cover_texture = extract_cover_art(&path, 256).map(|art| {
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [art.width, art.height],
-                        &art.rgba,
-                    );
-                    ctx.load_texture("velvetamp_cover_art", img, TextureOptions::LINEAR)
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn update_window_title(&mut self, ctx: &egui::Context, snap: &PlayerSnapshot) {
-        let desired = if let Some(track) = self.controller.playlist().current_track() {
-            let prefix = match snap.state {
-                PlaybackState::Playing => "▶ ",
-                PlaybackState::Paused => "❚❚ ",
-                PlaybackState::Stopped => "",
-            };
-            format!(
-                "{prefix}{} — {}  |  VelvetAmp",
-                track.display_title(),
-                track.display_artist()
-            )
-        } else {
-            "VelvetAmp".to_string()
-        };
-
-        if desired != self.last_window_title {
-            self.last_window_title = desired.clone();
-            ctx.send_viewport_cmd(ViewportCommand::Title(desired));
-        }
-    }
-
-    fn track_window_geometry(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
-            let vp = i.viewport();
-            if vp.minimized == Some(true) {
-                return;
-            }
-            if let Some(outer) = vp.outer_rect {
-                let pos = [outer.min.x, outer.min.y];
-                if is_valid_window_pos(pos) {
-                    self.saved_window_pos = Some(pos);
-                }
-            }
-            if !self.compact_mode {
-                let maximized = vp.maximized.unwrap_or(false);
-                self.saved_full_maximized = maximized;
-                if !maximized
-                    && let Some(inner) = vp.inner_rect
-                {
-                    let w = inner.width();
-                    let h = inner.height();
-                    if w >= MIN_FULL_WINDOW_SIZE[0] && h >= MIN_FULL_WINDOW_SIZE[1] {
-                        self.saved_full_window_size = [w, h];
-                    }
-                }
-            }
-        });
-    }
-
-    fn sync_window_mode(&mut self, ctx: &egui::Context) {
-        let desired = (self.compact_mode, self.show_eq_drawer);
-        if self.applied_window_mode == Some(desired) {
-            return;
-        }
-        let was_compact = self.applied_window_mode.is_some_and(|(c, _)| c);
-        self.applied_window_mode = Some(desired);
-
-        if self.compact_mode {
-            let mini = mini_window_size(self.show_eq_drawer);
-            let mini_vec = vec2(mini[0], mini[1]);
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(mini_vec));
-            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(mini_vec));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(mini_vec));
-        } else if was_compact {
-            ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(
-                MIN_FULL_WINDOW_SIZE[0],
-                MIN_FULL_WINDOW_SIZE[1],
-            )));
-            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(10_000.0, 10_000.0)));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
-                self.saved_full_window_size[0],
-                self.saved_full_window_size[1],
-            )));
-            if self.saved_full_maximized {
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
-            }
-        }
-    }
-
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
@@ -773,7 +587,7 @@ impl VelvetAmpApp {
                 self.theme_id = self.theme_id.cycle();
             }
             if i.key_pressed(Key::C) {
-                self.compact_mode = !self.compact_mode;
+                self.window.toggle_compact();
             }
             if i.key_pressed(Key::F) {
                 self.focus_search_next_frame = true;
@@ -787,9 +601,9 @@ impl VelvetAmpApp {
             if self.active_tab == MainTab::Library
                 && (i.key_pressed(Key::Backspace)
                     || (i.modifiers.alt && i.key_pressed(Key::ArrowLeft)))
-                && self.library_nav != LibraryNavLevel::Root
+                && self.library_ui.nav != LibraryNavLevel::Root
             {
-                self.navigate_library_back();
+                self.library_ui.navigate_back();
             }
             if i.key_pressed(Key::I) {
                 if self.inspector_track_idx.is_some() {
@@ -817,15 +631,22 @@ impl eframe::App for VelvetAmpApp {
             self.applied_theme = Some(self.theme_id);
         }
 
-        self.track_window_geometry(ctx);
+        self.window.track_geometry(ctx);
         self.controller.tick();
         self.poll_active_scan();
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
-        self.refresh_cover_art(ctx);
+
+        let current_cover = self
+            .controller
+            .playlist()
+            .current_track()
+            .map(|t| (t.id, t.path.as_path()));
+        self.cover_cache.sync_for_track(ctx, current_cover);
 
         let snap = self.controller.snapshot();
-        self.update_window_title(ctx, &snap);
+        self.window
+            .update_title(ctx, self.controller.playlist().current_track(), snap.state);
 
         if snap.state == PlaybackState::Playing
             && let Some(track) = self.controller.playlist().current_track()
@@ -834,7 +655,7 @@ impl eframe::App for VelvetAmpApp {
             let id = track.id;
             let path = track.path.clone();
             self.last_played_track_id = Some(id);
-            self.library.record_play(&path);
+            self.library_ui.library.record_play(&path);
             self.save_library_async();
         }
 
@@ -942,15 +763,18 @@ impl eframe::App for VelvetAmpApp {
 
                 if self.show_eq_drawer {
                     ui.add_space(10.0);
-                    self.render_eq_drawer(ui, &snap, palette);
+                    let cmds = render_eq_drawer(ui, &snap.dsp, &mut self.show_eq_drawer, palette);
+                    for cmd in cmds {
+                        let _ = self.controller.execute(cmd);
+                    }
                 }
 
-                if !self.compact_mode {
+                if !self.window.compact_mode {
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
                         let pl_label = format!("📋 Playlist ({})", self.controller.playlist().len());
-                        let lib_label = format!("📚 Library ({})", self.library.len());
+                        let lib_label = format!("📚 Library ({})", self.library_ui.library.len());
                         let pl_fill = toggle_fill(self.active_tab == MainTab::Playlist, palette);
                         let lib_fill = toggle_fill(self.active_tab == MainTab::Library, palette);
 
@@ -989,8 +813,16 @@ impl eframe::App for VelvetAmpApp {
                 }
             });
 
-        self.render_modals(ctx, palette);
-        self.sync_window_mode(ctx);
+        if let Some(idx) = self.inspector_track_idx {
+            let mut open = true;
+            render_track_inspector_modal(ctx, self.controller.playlist().get(idx), &mut open, palette);
+            if !open {
+                self.inspector_track_idx = None;
+            }
+        }
+        render_shortcuts_modal(ctx, &mut self.show_shortcuts_modal, palette);
+
+        self.window.sync_viewport_mode(ctx, self.show_eq_drawer);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

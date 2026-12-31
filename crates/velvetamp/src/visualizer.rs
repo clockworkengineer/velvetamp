@@ -3,6 +3,8 @@ use velvetamp_core::AudioLevels;
 
 use crate::theme::ThemePalette;
 
+type VisualizerRenderer = fn(&egui::Painter, Rect, &AudioLevels, ThemePalette);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VisualizerMode {
     #[default]
@@ -12,41 +14,71 @@ pub enum VisualizerMode {
     Dual,
 }
 
+pub struct VisualizerSpec {
+    pub mode: VisualizerMode,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub render: VisualizerRenderer,
+}
+
+/// Single source of truth for visualizer modes and rendering strategies (Open/Closed Principle).
+pub const VISUALIZER_SPECS: &[VisualizerSpec] = &[
+    VisualizerSpec {
+        mode: VisualizerMode::Spectrum,
+        key: "spectrum",
+        label: "FFT",
+        render: render_spectrum,
+    },
+    VisualizerSpec {
+        mode: VisualizerMode::Mirror,
+        key: "mirror",
+        label: "MIRROR",
+        render: draw_mirror_bars,
+    },
+    VisualizerSpec {
+        mode: VisualizerMode::Oscilloscope,
+        key: "scope",
+        label: "SCOPE",
+        render: draw_oscilloscope,
+    },
+    VisualizerSpec {
+        mode: VisualizerMode::Dual,
+        key: "dual",
+        label: "DUAL",
+        render: render_dual,
+    },
+];
+
 impl VisualizerMode {
+    pub fn spec(self) -> &'static VisualizerSpec {
+        VISUALIZER_SPECS
+            .iter()
+            .find(|s| s.mode == self)
+            .unwrap_or(&VISUALIZER_SPECS[0])
+    }
+
     pub fn id_str(self) -> &'static str {
-        match self {
-            Self::Spectrum => "spectrum",
-            Self::Mirror => "mirror",
-            Self::Oscilloscope => "scope",
-            Self::Dual => "dual",
-        }
+        self.spec().key
     }
 
     pub fn from_id_str(s: &str) -> Self {
-        match s {
-            "mirror" => Self::Mirror,
-            "scope" => Self::Oscilloscope,
-            "dual" => Self::Dual,
-            _ => Self::Spectrum,
-        }
+        VISUALIZER_SPECS
+            .iter()
+            .find(|spec| spec.key == s)
+            .map(|spec| spec.mode)
+            .unwrap_or_default()
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Spectrum => "FFT",
-            Self::Mirror => "MIRROR",
-            Self::Oscilloscope => "SCOPE",
-            Self::Dual => "DUAL",
-        }
+        self.spec().label
     }
 
     pub fn cycle(self) -> Self {
-        match self {
-            Self::Spectrum => Self::Mirror,
-            Self::Mirror => Self::Oscilloscope,
-            Self::Oscilloscope => Self::Dual,
-            Self::Dual => Self::Spectrum,
-        }
+        let idx = VISUALIZER_SPECS
+            .iter()
+            .position(|s| s.mode == self)
+            .unwrap_or(0);
+        VISUALIZER_SPECS[(idx + 1) % VISUALIZER_SPECS.len()].mode
     }
 }
 
@@ -73,7 +105,6 @@ pub fn draw_visualizer(
     let main_h = inner.height() - 14.0;
     let main_rect = Rect::from_min_size(inner.min, vec2(inner.width(), main_h));
 
-    // Subtle horizontal grid lines
     let grid_color = Color32::from_rgba_unmultiplied(
         palette.border_subtle.r(),
         palette.border_subtle.g(),
@@ -88,26 +119,17 @@ pub fn draw_visualizer(
         );
     }
 
-    match mode {
-        VisualizerMode::Spectrum => draw_spectrum_bars(&painter, main_rect, levels, palette, false),
-        VisualizerMode::Mirror => draw_mirror_bars(&painter, main_rect, levels, palette),
-        VisualizerMode::Oscilloscope => draw_oscilloscope(&painter, main_rect, levels, palette),
-        VisualizerMode::Dual => {
-            draw_spectrum_bars(&painter, main_rect, levels, palette, true);
-            draw_oscilloscope(&painter, main_rect, levels, palette);
-        }
-    }
+    let spec = mode.spec();
+    (spec.render)(&painter, main_rect, levels, palette);
 
-    // Subtle mode badge in top-right corner
     painter.text(
         pos2(main_rect.right() - 2.0, main_rect.top() + 1.0),
         egui::Align2::RIGHT_TOP,
-        mode.label(),
+        spec.label,
         FontId::monospace(9.0),
         palette.text_muted,
     );
 
-    // Stereo L/R VU meters with peak-hold ticks at bottom
     let vu_y = inner.bottom() - 8.0;
     let half_w = (inner.width() - 8.0) * 0.5;
     draw_vu_bar(
@@ -128,6 +150,20 @@ pub fn draw_visualizer(
     resp.on_hover_text("Click to cycle visualizer mode (V)").clicked()
 }
 
+fn render_spectrum(
+    painter: &egui::Painter,
+    rect: Rect,
+    levels: &AudioLevels,
+    palette: ThemePalette,
+) {
+    draw_spectrum_bars(painter, rect, levels, palette, false);
+}
+
+fn render_dual(painter: &egui::Painter, rect: Rect, levels: &AudioLevels, palette: ThemePalette) {
+    draw_spectrum_bars(painter, rect, levels, palette, true);
+    draw_oscilloscope(painter, rect, levels, palette);
+}
+
 fn draw_spectrum_bars(
     painter: &egui::Painter,
     rect: Rect,
@@ -144,7 +180,8 @@ fn draw_spectrum_bars(
         let peak = levels.peak_bands[i].clamp(0.0, 1.0);
         let h = (val * rect.height()).max(2.0);
         let x = rect.left() + i as f32 * (bar_w + gap);
-        let bar_rect = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
+        let bar_rect =
+            Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
 
         let mut col = palette.spectrum_color(val);
         if dimmed {
@@ -152,9 +189,9 @@ fn draw_spectrum_bars(
         }
         painter.rect_filled(bar_rect, CornerRadius::same(2), col);
 
-        // Peak-hold cap
         if peak > 0.04 {
-            let peak_y = (rect.bottom() - peak * rect.height()).clamp(rect.top(), rect.bottom() - 2.0);
+            let peak_y =
+                (rect.bottom() - peak * rect.height()).clamp(rect.top(), rect.bottom() - 2.0);
             let cap = Rect::from_min_size(pos2(x, peak_y), vec2(bar_w, 2.0));
             painter.rect_filled(cap, CornerRadius::same(1), palette.accent_secondary);
         }

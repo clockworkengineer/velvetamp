@@ -6,8 +6,7 @@ use std::sync::{
 };
 use std::thread;
 
-use velvetamp_audio::read_track_from_path;
-use velvetamp_core::{MusicLibrary, Track, walk_audio_directory};
+use velvetamp_core::{MetadataReader, MusicLibrary, Repository, Track, walk_audio_directory};
 
 /// Progress events emitted by the background folder scanner thread.
 pub enum ScanEvent {
@@ -40,9 +39,10 @@ pub struct ActiveScan {
     pub status_detail: String,
 }
 
-/// Spawns a non-blocking folder scan + tag indexing worker thread.
+/// Spawns a non-blocking folder scan + tag indexing worker thread using an injected `MetadataReader` (DIP).
 pub fn spawn_folder_scan(
     folders: Vec<PathBuf>,
+    reader: Arc<dyn MetadataReader>,
     prune_missing: bool,
     add_to_playlist: bool,
     autoplay_if_idle: bool,
@@ -95,7 +95,7 @@ pub fn spawn_folder_scan(
                 total,
                 current_file: file_name,
             });
-            tracks.push(read_track_from_path(&file));
+            tracks.push(reader.read_track(&file));
         }
 
         let _ = tx.send(ScanEvent::Finished {
@@ -118,22 +118,21 @@ pub fn spawn_folder_scan(
     }
 }
 
-/// Coalescing background persistence worker so `library.json` disk writes never hitch the UI.
+/// Coalescing background persistence worker backed by an injected `Repository<MusicLibrary>` (DIP).
 pub struct BackgroundLibrarySaver {
     tx: Sender<MusicLibrary>,
 }
 
 impl BackgroundLibrarySaver {
-    pub fn new(target_path: Option<PathBuf>) -> Self {
+    pub fn new(repo: Option<Box<dyn Repository<MusicLibrary>>>) -> Self {
         let (tx, rx) = mpsc::channel::<MusicLibrary>();
         thread::spawn(move || {
             while let Ok(mut latest) = rx.recv() {
-                // Coalesce any burst of queued updates so we only write the newest snapshot.
                 while let Ok(newer) = rx.try_recv() {
                     latest = newer;
                 }
-                if let Some(ref path) = target_path {
-                    let _ = latest.save_to_path(path);
+                if let Some(ref repo) = repo {
+                    let _ = repo.save(&latest);
                 }
             }
         });

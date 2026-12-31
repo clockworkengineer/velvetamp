@@ -6,7 +6,17 @@ use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::prelude::Accessor;
 use lofty::tag::Tag;
-use velvetamp_core::{Track, TrackMetadata};
+use velvetamp_core::{MetadataReader, Track, TrackMetadata};
+
+/// Concrete `MetadataReader` backed by `lofty`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoftyMetadataReader;
+
+impl MetadataReader for LoftyMetadataReader {
+    fn read_track(&self, path: &Path) -> Track {
+        read_track_from_path(path)
+    }
+}
 
 /// Decoded RGBA album cover artwork ready for GPU texture upload.
 #[derive(Debug, Clone)]

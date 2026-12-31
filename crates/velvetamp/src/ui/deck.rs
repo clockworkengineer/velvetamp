@@ -7,7 +7,7 @@ use eframe::egui::{
 use velvetamp_core::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, format_duration};
 
 use crate::app::VelvetAmpApp;
-use crate::theme::{ThemeId, ThemePalette};
+use crate::theme::{THEME_SPECS, ThemePalette};
 use crate::ui::{badge, card_frame, channel_label, draw_cover_art, toggle_fill};
 use crate::visualizer::draw_visualizer;
 
@@ -52,8 +52,8 @@ impl VelvetAmpApp {
                             self.show_shortcuts_modal = !self.show_shortcuts_modal;
                         }
 
-                        let mini_fill = toggle_fill(self.compact_mode, p);
-                        let mini_label = if self.compact_mode { "Full" } else { "Mini" };
+                        let mini_fill = toggle_fill(self.window.compact_mode, p);
+                        let mini_label = if self.window.compact_mode { "Full" } else { "Mini" };
                         if ui
                             .add(
                                 Button::new(mini_label)
@@ -63,7 +63,7 @@ impl VelvetAmpApp {
                             .on_hover_text("Toggle Fixed-Size Mini Window / Full Window (C)")
                             .clicked()
                         {
-                            self.compact_mode = !self.compact_mode;
+                            self.window.toggle_compact();
                         }
 
                         // Sleep timer menu button
@@ -107,10 +107,12 @@ impl VelvetAmpApp {
                         ui.menu_button("🎨", |ui| {
                             ui.label(RichText::new("Theme").strong());
                             ui.separator();
-                            for &tid in ThemeId::ALL {
-                                if ui.selectable_label(self.theme_id == tid, tid.label()).clicked()
+                            for spec in THEME_SPECS {
+                                if ui
+                                    .selectable_label(self.theme_id == spec.id, spec.label)
+                                    .clicked()
                                 {
-                                    self.theme_id = tid;
+                                    self.theme_id = spec.id;
                                     ui.close_menu();
                                 }
                             }
@@ -155,7 +157,7 @@ impl VelvetAmpApp {
                 // Main deck: Album Art + Track Metadata (left) + FFT/Scope Visualizer (right)
                 ui.columns(2, |cols| {
                     cols[0].horizontal(|ui| {
-                        draw_cover_art(ui, self.cover_texture.as_ref(), snap.state, p);
+                        draw_cover_art(ui, self.cover_cache.texture(), snap.state, p);
                         ui.add_space(10.0);
 
                         ui.vertical(|ui| {
