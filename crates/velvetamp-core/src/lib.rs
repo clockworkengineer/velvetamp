@@ -395,4 +395,38 @@ mod tests {
         let restored: MusicLibrary = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, lib);
     }
+
+    #[test]
+    fn music_library_o1_index_scales_to_10000_tracks() {
+        let mut lib = MusicLibrary::new();
+        let tracks: Vec<Track> = (0..10_000)
+            .map(|i| {
+                Track::with_metadata(
+                    format!("music/artist_{}/album_{}/track_{i}.mp3", i % 200, i % 500),
+                    TrackMetadata {
+                        title: Some(format!("Track {i}")),
+                        artist: Some(format!("Artist {}", i % 200)),
+                        album: Some(format!("Album {}", i % 500)),
+                        genre: Some(format!("Genre {}", i % 20)),
+                        year: Some(1980 + (i % 45) as u32),
+                        track_number: Some((i % 15 + 1) as u32),
+                        duration: Some(Duration::from_secs(210)),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        assert_eq!(lib.upsert_tracks(tracks.iter()), 10_000);
+        // Re-upserting all 10,000 tracks must stay fast via O(1) path_index
+        assert_eq!(lib.upsert_tracks(tracks.iter()), 0);
+        let groups = lib.groups(LibraryView::ByArtist, "");
+        assert_eq!(groups.len(), 200);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "10k-track upsert + re-upsert + grouping took too long: {elapsed:?}"
+        );
+    }
 }

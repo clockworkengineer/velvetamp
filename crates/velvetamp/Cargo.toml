@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "VelvetAmp — sleek native Rust MPEG and audio file player"
 
+[features]
+default = []
+accessibility = ["eframe/accesskit"]
+
 [lib]
 name = "velvetamp_app"
 crate-type = ["cdylib", "rlib"]

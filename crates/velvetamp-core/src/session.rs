@@ -80,9 +80,11 @@ impl SessionState {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
+        let json = serde_json::to_vec(self)
             .map_err(|e| CoreError::Serialization(format!("failed to serialize session: {e}")))?;
-        fs::write(path, json)?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, path)?;
         Ok(())
     }
 }

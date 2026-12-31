@@ -54,11 +54,20 @@ pub struct Playlist {
     shuffle: bool,
     shuffle_order: Vec<usize>,
     up_next: VecDeque<usize>,
+    version: u64,
 }
 
 impl Playlist {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn len(&self) -> usize {
@@ -158,7 +167,9 @@ impl Playlist {
             .get_mut(index)
             .ok_or(CoreError::InvalidTrackIndex { index, len })?;
         track.favorite = !track.favorite;
-        Ok(track.favorite)
+        let fav = track.favorite;
+        self.bump_version();
+        Ok(fav)
     }
 
     /// Adds a track and returns its index.
@@ -168,6 +179,7 @@ impl Playlist {
         if self.shuffle {
             self.shuffle_order.push(idx);
         }
+        self.bump_version();
         idx
     }
 
@@ -175,8 +187,11 @@ impl Playlist {
     pub fn add_tracks(&mut self, tracks: impl IntoIterator<Item = Track>) {
         let start = self.tracks.len();
         self.tracks.extend(tracks);
-        if self.shuffle && self.tracks.len() > start {
-            self.rebuild_shuffle_order();
+        if self.tracks.len() > start {
+            if self.shuffle {
+                self.rebuild_shuffle_order();
+            }
+            self.bump_version();
         }
     }
 
@@ -224,6 +239,7 @@ impl Playlist {
         if self.shuffle {
             self.rebuild_shuffle_order();
         }
+        self.bump_version();
         Ok(removed)
     }
 
@@ -265,6 +281,7 @@ impl Playlist {
         if self.shuffle {
             self.rebuild_shuffle_order();
         }
+        self.bump_version();
         Ok(())
     }
 
@@ -316,6 +333,7 @@ impl Playlist {
         if self.shuffle {
             self.rebuild_shuffle_order();
         }
+        self.bump_version();
     }
 
     /// Reverses the order of tracks while preserving the currently selected track.
@@ -327,6 +345,7 @@ impl Playlist {
         if self.shuffle {
             self.rebuild_shuffle_order();
         }
+        self.bump_version();
     }
 
     /// Removes duplicate tracks sharing the same file path, returning the number removed.
@@ -343,6 +362,7 @@ impl Playlist {
             if self.shuffle {
                 self.rebuild_shuffle_order();
             }
+            self.bump_version();
         }
         removed
     }
@@ -353,6 +373,7 @@ impl Playlist {
         self.current_index = None;
         self.shuffle_order.clear();
         self.up_next.clear();
+        self.bump_version();
     }
 
     /// Computes and selects the next track index according to Up Next queue, shuffle, and repeat rules.
@@ -464,10 +485,11 @@ impl Playlist {
 
     /// Returns indices of tracks matching `query` (and optionally restricted to favorites).
     pub fn filtered_indices(&self, query: &str, favorites_only: bool) -> Vec<usize> {
+        let q_lower = query.trim().to_ascii_lowercase();
         self.tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| (!favorites_only || t.favorite) && t.matches_query(query))
+            .filter(|(_, t)| (!favorites_only || t.favorite) && t.matches_query_lower(&q_lower))
             .map(|(i, _)| i)
             .collect()
     }

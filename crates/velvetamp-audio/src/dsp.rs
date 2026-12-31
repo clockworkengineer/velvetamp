@@ -106,6 +106,8 @@ pub struct DspSource<S> {
     preamp_linear: f32,
     left_gain: f32,
     right_gain: f32,
+    eq_active: bool,
+    balance_active: bool,
     channels: usize,
     sample_rate: f32,
     channel_cursor: usize,
@@ -133,6 +135,8 @@ where
             preamp_linear: 1.0,
             left_gain: 1.0,
             right_gain: 1.0,
+            eq_active: false,
+            balance_active: false,
             channels,
             sample_rate,
             channel_cursor: 0,
@@ -162,7 +166,8 @@ where
         // Octave-spaced 10-band graphic EQ Q factor (~1.414)
         const Q: f32 = 1.414;
 
-        if self.settings.eq.enabled {
+        if self.settings.eq.enabled && !self.settings.eq.is_flat() {
+            self.eq_active = true;
             self.preamp_linear = 10.0_f32.powf(self.settings.eq.preamp_db / 20.0);
             for (i, &freq) in EQ_BAND_FREQS.iter().enumerate() {
                 self.bands[i].configure_peaking(
@@ -173,6 +178,7 @@ where
                 );
             }
         } else {
+            self.eq_active = false;
             self.preamp_linear = 1.0;
             for band in &mut self.bands {
                 band.bypass = true;
@@ -181,6 +187,7 @@ where
 
         // Balance: -1.0 attenuates right to 0; +1.0 attenuates left to 0.
         let bal = self.settings.balance.clamp(-1.0, 1.0);
+        self.balance_active = self.channels >= 2 && bal.abs() > 0.001;
         self.left_gain = if bal > 0.0 { 1.0 - bal } else { 1.0 };
         self.right_gain = if bal < 0.0 { 1.0 + bal } else { 1.0 };
     }
@@ -215,14 +222,18 @@ where
         let ch = self.channel_cursor;
         self.channel_cursor = (self.channel_cursor + 1) % self.channels;
 
-        if self.settings.eq.enabled {
+        if !self.eq_active && !self.balance_active {
+            return Some(sample);
+        }
+
+        if self.eq_active {
             sample *= self.preamp_linear;
             for band in &mut self.bands {
                 sample = band.process(sample, ch);
             }
         }
 
-        if self.channels >= 2 {
+        if self.balance_active {
             if ch == 0 {
                 sample *= self.left_gain;
             } else if ch == 1 {

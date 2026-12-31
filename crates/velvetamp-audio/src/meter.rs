@@ -15,7 +15,6 @@ pub struct MeteringSource<S> {
     inner: S,
     levels: Arc<Mutex<AudioLevels>>,
     channels: usize,
-    sample_rate: f32,
     channel_cursor: usize,
     mono_buf: [f32; FFT_SIZE],
     frame_idx: usize,
@@ -24,6 +23,7 @@ pub struct MeteringSource<S> {
     left_count: usize,
     right_count: usize,
     hann: [f32; FFT_SIZE],
+    band_bins: [(usize, usize); 16],
 }
 
 impl<S> MeteringSource<S>
@@ -38,11 +38,25 @@ where
             *w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
         }
 
+        // Precompute log-spaced 16 frequency bin ranges (40 Hz .. 16 kHz) once.
+        let half = FFT_SIZE / 2;
+        let min_hz = 40.0_f32;
+        let max_hz = (sample_rate * 0.45).clamp(400.0, 16_000.0);
+        let ratio = (max_hz / min_hz).powf(1.0 / 16.0);
+        let hz_per_bin = sample_rate / FFT_SIZE as f32;
+        let mut band_bins = [(1usize, 2usize); 16];
+        for (b, slot) in band_bins.iter_mut().enumerate() {
+            let f_lo = min_hz * ratio.powi(b as i32);
+            let f_hi = min_hz * ratio.powi(b as i32 + 1);
+            let bin_lo = ((f_lo / hz_per_bin).floor() as usize).clamp(1, half - 1);
+            let bin_hi = ((f_hi / hz_per_bin).ceil() as usize).clamp(bin_lo + 1, half);
+            *slot = (bin_lo, bin_hi);
+        }
+
         Self {
             inner,
             levels,
             channels,
-            sample_rate,
             channel_cursor: 0,
             mono_buf: [0.0; FFT_SIZE],
             frame_idx: 0,
@@ -51,6 +65,7 @@ where
             left_count: 0,
             right_count: 0,
             hann,
+            band_bins,
         }
     }
 
@@ -77,30 +92,21 @@ where
         }
         fft_in_place(&mut re, &mut im);
 
-        // Log-spaced 16 frequency bands from 40 Hz to ~16 kHz.
-        let half = FFT_SIZE / 2;
-        let min_hz = 40.0_f32;
-        let max_hz = (self.sample_rate * 0.45).clamp(400.0, 16_000.0);
-        let ratio = (max_hz / min_hz).powf(1.0 / 16.0);
-        let hz_per_bin = self.sample_rate / FFT_SIZE as f32;
-
+        // Accumulate precomputed log-spaced 16 frequency bands.
+        let inv_scale = 1.0 / (FFT_SIZE as f32 * 0.25);
         let mut raw_bands = [0.0_f32; 16];
         for (b, slot) in raw_bands.iter_mut().enumerate() {
-            let f_lo = min_hz * ratio.powi(b as i32);
-            let f_hi = min_hz * ratio.powi(b as i32 + 1);
-            let bin_lo = ((f_lo / hz_per_bin).floor() as usize).clamp(1, half - 1);
-            let bin_hi = ((f_hi / hz_per_bin).ceil() as usize).clamp(bin_lo + 1, half);
-
-            let mut max_mag = 0.0_f32;
+            let (bin_lo, bin_hi) = self.band_bins[b];
+            let mut max_mag_sq = 0.0_f32;
             for k in bin_lo..bin_hi {
-                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_SIZE as f32 * 0.25);
-                if mag > max_mag {
-                    max_mag = mag;
+                let mag_sq = re[k] * re[k] + im[k] * im[k];
+                if mag_sq > max_mag_sq {
+                    max_mag_sq = mag_sq;
                 }
             }
-            // Convert magnitude to dB-like perceptual scale [-54dB..0dB] -> [0..1]
+            let max_mag = max_mag_sq.sqrt() * inv_scale;
+            // Convert magnitude to dB-like perceptual scale [-52dB..0dB] -> [0..1]
             let db = 20.0 * (max_mag + 1e-6).log10();
-            // Slight high-frequency tilt so treble stays lively like Winamp/Foobar
             let tilt = b as f32 * 0.55;
             *slot = ((db + 52.0 + tilt) / 52.0).clamp(0.0, 1.0);
         }
@@ -112,7 +118,8 @@ where
             *w = self.mono_buf[i * step].clamp(-1.0, 1.0);
         }
 
-        if let Ok(mut guard) = self.levels.lock() {
+        // Non-blocking try_lock ensures the audio callback never stalls waiting on UI frames.
+        if let Ok(mut guard) = self.levels.try_lock() {
             guard.left = smooth(guard.left, norm_left);
             guard.right = smooth(guard.right, norm_right);
             guard.left_peak = update_peak(guard.left_peak, guard.left, 0.015);

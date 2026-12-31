@@ -175,20 +175,50 @@ impl Track {
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim();
         if q.is_empty() {
             return true;
         }
-        self.display_title().to_ascii_lowercase().contains(&q)
-            || self.display_artist().to_ascii_lowercase().contains(&q)
-            || self.display_album().to_ascii_lowercase().contains(&q)
-            || self.display_genre().to_ascii_lowercase().contains(&q)
+        let q_lower = q.to_ascii_lowercase();
+        self.matches_query_lower(&q_lower)
+    }
+
+    /// Allocation-free case-insensitive search against a pre-lowercased query string.
+    pub fn matches_query_lower(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        if let Some(title) = self.metadata.title.as_deref().map(str::trim)
+            && !title.is_empty()
+            && contains_ignore_ascii_case(title, query_lower)
+        {
+            return true;
+        }
+        contains_ignore_ascii_case(self.display_artist(), query_lower)
+            || contains_ignore_ascii_case(self.display_album(), query_lower)
+            || contains_ignore_ascii_case(self.display_genre(), query_lower)
             || self
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                .is_some_and(|n| contains_ignore_ascii_case(n, query_lower))
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII lowercase).
+#[inline]
+pub fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let n_bytes = needle_lower.as_bytes();
+    let h_bytes = haystack.as_bytes();
+    if n_bytes.is_empty() {
+        return true;
+    }
+    if n_bytes.len() > h_bytes.len() {
+        return false;
+    }
+    h_bytes
+        .windows(n_bytes.len())
+        .any(|w| w.iter().zip(n_bytes).all(|(&h, &n)| h.to_ascii_lowercase() == n))
 }
 
 /// Formats a byte count into human-readable units (B, KB, MB, GB).

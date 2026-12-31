@@ -1,5 +1,7 @@
 pub mod app;
+pub mod scanner;
 pub mod theme;
+pub mod ui;
 pub mod visualizer;
 
 #[cfg(target_os = "android")]

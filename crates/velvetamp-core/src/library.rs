@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::track::{AudioFormat, Track, TrackMetadata};
+use crate::track::{AudioFormat, Track, TrackMetadata, contains_ignore_ascii_case};
 
 /// How the persistent Music Library is organized in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -192,34 +192,97 @@ impl LibraryTrack {
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim();
         if q.is_empty() {
             return true;
         }
-        self.display_title().to_ascii_lowercase().contains(&q)
-            || self.display_artist().to_ascii_lowercase().contains(&q)
-            || self.display_album().to_ascii_lowercase().contains(&q)
-            || self.display_genre().to_ascii_lowercase().contains(&q)
-            || self.display_year().to_ascii_lowercase().contains(&q)
+        let q_lower = q.to_ascii_lowercase();
+        self.matches_query_lower(&q_lower)
+    }
+
+    /// Allocation-free case-insensitive search against a pre-lowercased query string.
+    pub fn matches_query_lower(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        if let Some(title) = self.title.as_deref().map(str::trim)
+            && !title.is_empty()
+            && contains_ignore_ascii_case(title, query_lower)
+        {
+            return true;
+        }
+        if let Some(y) = self.year
+            && contains_ignore_ascii_case(&y.to_string(), query_lower)
+        {
+            return true;
+        }
+        contains_ignore_ascii_case(self.display_artist(), query_lower)
+            || contains_ignore_ascii_case(self.display_album(), query_lower)
+            || contains_ignore_ascii_case(self.display_genre(), query_lower)
             || self
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                .is_some_and(|n| contains_ignore_ascii_case(n, query_lower))
     }
 }
 
 /// Persistent music library persisted to `library.json` between launches.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MusicLibrary {
     pub watched_folders: Vec<PathBuf>,
     pub tracks: Vec<LibraryTrack>,
+    #[serde(skip)]
+    path_index: HashMap<PathBuf, usize>,
+    #[serde(skip)]
+    version: u64,
 }
+
+impl PartialEq for MusicLibrary {
+    fn eq(&self, other: &Self) -> bool {
+        self.watched_folders == other.watched_folders && self.tracks == other.tracks
+    }
+}
+
+impl Eq for MusicLibrary {}
 
 impl MusicLibrary {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Rebuilds the internal `path -> index` lookup table.
+    pub fn rebuild_index(&mut self) {
+        self.path_index.clear();
+        self.path_index.reserve(self.tracks.len());
+        for (i, t) in self.tracks.iter().enumerate() {
+            self.path_index.insert(t.path.clone(), i);
+        }
+    }
+
+    fn ensure_index(&mut self) {
+        if self.path_index.len() != self.tracks.len() {
+            self.rebuild_index();
+        }
+    }
+
+    pub fn get_by_path(&self, path: &Path) -> Option<&LibraryTrack> {
+        if let Some(&idx) = self.path_index.get(path)
+            && let Some(t) = self.tracks.get(idx)
+            && t.path == path
+        {
+            return Some(t);
+        }
+        self.tracks.iter().find(|t| t.path == path)
     }
 
     pub fn default_path() -> Option<PathBuf> {
@@ -235,17 +298,21 @@ impl MusicLibrary {
 
     pub fn load_from_path(path: &Path) -> CoreResult<Self> {
         let data = fs::read_to_string(path)?;
-        serde_json::from_str(&data)
-            .map_err(|e| CoreError::Serialization(format!("failed to parse library: {e}")))
+        let mut lib: Self = serde_json::from_str(&data)
+            .map_err(|e| CoreError::Serialization(format!("failed to parse library: {e}")))?;
+        lib.rebuild_index();
+        Ok(lib)
     }
 
     pub fn save_to_path(&self, path: &Path) -> CoreResult<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
+        let json = serde_json::to_vec(self)
             .map_err(|e| CoreError::Serialization(format!("failed to serialize library: {e}")))?;
-        fs::write(path, json)?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
@@ -266,19 +333,28 @@ impl MusicLibrary {
             return false;
         }
         self.watched_folders.push(folder);
+        self.bump_version();
         true
     }
 
     pub fn remove_watched_folder(&mut self, folder: &Path) -> bool {
         let before = self.watched_folders.len();
         self.watched_folders.retain(|f| f != folder);
-        self.watched_folders.len() < before
+        let removed = self.watched_folders.len() < before;
+        if removed {
+            self.bump_version();
+        }
+        removed
     }
 
-    /// Inserts or updates a track by path, preserving user state (`favorite`, `play_count`,
-    /// `date_added_secs`, `last_played_secs`). Returns `true` if a new track was added.
+    /// Inserts or updates a track by path in O(1) time, preserving user state
+    /// (`favorite`, `play_count`, `date_added_secs`, `last_played_secs`).
+    /// Returns `true` if a new track was added.
     pub fn upsert_track(&mut self, track: &Track) -> bool {
-        if let Some(existing) = self.tracks.iter_mut().find(|t| t.path == track.path) {
+        self.ensure_index();
+        if let Some(&idx) = self.path_index.get(&track.path)
+            && let Some(existing) = self.tracks.get_mut(idx)
+        {
             existing.title = track.metadata.title.clone();
             existing.artist = track.metadata.artist.clone();
             existing.album = track.metadata.album.clone();
@@ -295,15 +371,20 @@ impl MusicLibrary {
             if track.favorite {
                 existing.favorite = true;
             }
+            self.bump_version();
             false
         } else {
+            let idx = self.tracks.len();
+            self.path_index.insert(track.path.clone(), idx);
             self.tracks.push(LibraryTrack::from_track(track));
+            self.bump_version();
             true
         }
     }
 
-    /// Upserts multiple tracks and returns the number of newly added tracks.
+    /// Upserts multiple tracks in O(K) total time and returns the number of newly added tracks.
     pub fn upsert_tracks<'a>(&mut self, tracks: impl IntoIterator<Item = &'a Track>) -> usize {
+        self.ensure_index();
         let mut added = 0;
         for track in tracks {
             if self.upsert_track(track) {
@@ -317,46 +398,65 @@ impl MusicLibrary {
     pub fn remove_by_path(&mut self, path: &Path) -> bool {
         let before = self.tracks.len();
         self.tracks.retain(|t| t.path != path);
-        self.tracks.len() < before
+        let removed = self.tracks.len() < before;
+        if removed {
+            self.rebuild_index();
+            self.bump_version();
+        }
+        removed
     }
 
     /// Removes library entries whose underlying files no longer exist on disk.
     pub fn prune_missing(&mut self) -> usize {
         let before = self.tracks.len();
         self.tracks.retain(|t| t.path.exists());
-        before - self.tracks.len()
+        let removed = before - self.tracks.len();
+        if removed > 0 {
+            self.rebuild_index();
+            self.bump_version();
+        }
+        removed
     }
 
-    /// Records a playback event for `path`, incrementing `play_count` and updating `last_played_secs`.
+    /// Records a playback event for `path` in O(1) time, incrementing `play_count`.
     pub fn record_play(&mut self, path: &Path) {
-        if let Some(entry) = self.tracks.iter_mut().find(|t| t.path == path) {
+        self.ensure_index();
+        if let Some(&idx) = self.path_index.get(path)
+            && let Some(entry) = self.tracks.get_mut(idx)
+        {
             entry.play_count = entry.play_count.saturating_add(1);
             entry.last_played_secs = Some(now_unix_secs());
+            self.bump_version();
         }
     }
 
-    /// Sets the favorite flag on a track by path.
+    /// Sets the favorite flag on a track by path in O(1) time.
     pub fn set_favorite(&mut self, path: &Path, favorite: bool) -> bool {
-        if let Some(entry) = self.tracks.iter_mut().find(|t| t.path == path) {
+        self.ensure_index();
+        if let Some(&idx) = self.path_index.get(path)
+            && let Some(entry) = self.tracks.get_mut(idx)
+        {
             entry.favorite = favorite;
+            self.bump_version();
             true
         } else {
             false
         }
     }
 
-    /// Toggles the favorite flag on a track by path, returning the new state.
+    /// Toggles the favorite flag on a track by path in O(1) time, returning the new state.
     pub fn toggle_favorite(&mut self, path: &Path) -> Option<bool> {
-        let entry = self.tracks.iter_mut().find(|t| t.path == path)?;
+        self.ensure_index();
+        let &idx = self.path_index.get(path)?;
+        let entry = self.tracks.get_mut(idx)?;
         entry.favorite = !entry.favorite;
-        Some(entry.favorite)
+        let fav = entry.favorite;
+        self.bump_version();
+        Some(fav)
     }
 
     pub fn is_favorite(&self, path: &Path) -> bool {
-        self.tracks
-            .iter()
-            .find(|t| t.path == path)
-            .is_some_and(|t| t.favorite)
+        self.get_by_path(path).is_some_and(|t| t.favorite)
     }
 
     /// Returns grouped categories (Artists, Albums, Genres, or Years) matching `query`.
@@ -366,11 +466,12 @@ impl MusicLibrary {
         }
 
         // Accumulate (display_key, subtitle_candidates, count, duration) keyed by case-insensitive key
+        let q_lower = query.trim().to_ascii_lowercase();
         let mut map: BTreeMap<String, (String, HashMap<String, usize>, usize, Duration)> =
             BTreeMap::new();
 
         for track in &self.tracks {
-            if !track.matches_query(query) {
+            if !track.matches_query_lower(&q_lower) {
                 continue;
             }
             let (raw_key, subtitle_val) = match view {
@@ -464,10 +565,11 @@ impl MusicLibrary {
         query: &str,
     ) -> Vec<LibraryGroup> {
         let key_lower = group_key.to_ascii_lowercase();
+        let q_lower = query.trim().to_ascii_lowercase();
         let mut map: BTreeMap<String, (String, Option<u32>, usize, Duration)> = BTreeMap::new();
 
         for track in &self.tracks {
-            if !track.matches_query(query) {
+            if !track.matches_query_lower(&q_lower) {
                 continue;
             }
             let matches_group = match view {
@@ -504,33 +606,35 @@ impl MusicLibrary {
             .collect()
     }
 
-    /// Returns all tracks in a specific album, optionally scoped to an artist/genre/year,
-    /// sorted naturally by track number then title.
-    pub fn tracks_for_album(
+    /// Returns indices into `self.tracks` for a specific album, sorted naturally by track number then title.
+    pub fn track_indices_for_album(
         &self,
         parent_filter: Option<(LibraryView, &str)>,
         album: &str,
         query: &str,
-    ) -> Vec<&LibraryTrack> {
+    ) -> Vec<usize> {
         let album_lower = album.to_ascii_lowercase();
+        let q_lower = query.trim().to_ascii_lowercase();
         let parent_lower = parent_filter.map(|(v, k)| (v, k.to_ascii_lowercase()));
 
-        let mut results: Vec<&LibraryTrack> = self
+        let mut indices: Vec<usize> = self
             .tracks
             .iter()
-            .filter(|t| t.matches_query(query))
-            .filter(|t| t.display_album().to_ascii_lowercase() == album_lower)
-            .filter(|t| match &parent_lower {
-                Some((LibraryView::ByArtist, k)) => {
-                    t.display_artist().to_ascii_lowercase() == *k
-                }
-                Some((LibraryView::ByGenre, k)) => t.display_genre().to_ascii_lowercase() == *k,
-                Some((LibraryView::ByYear, k)) => t.display_year().to_ascii_lowercase() == *k,
+            .enumerate()
+            .filter(|(_, t)| t.matches_query_lower(&q_lower))
+            .filter(|(_, t)| t.display_album().eq_ignore_ascii_case(&album_lower))
+            .filter(|(_, t)| match &parent_lower {
+                Some((LibraryView::ByArtist, k)) => t.display_artist().eq_ignore_ascii_case(k),
+                Some((LibraryView::ByGenre, k)) => t.display_genre().eq_ignore_ascii_case(k),
+                Some((LibraryView::ByYear, k)) => t.display_year().eq_ignore_ascii_case(k),
                 _ => true,
             })
+            .map(|(i, _)| i)
             .collect();
 
-        results.sort_by(|a, b| {
+        indices.sort_by(|&ai, &bi| {
+            let a = &self.tracks[ai];
+            let b = &self.tracks[bi];
             a.track_number
                 .unwrap_or(u32::MAX)
                 .cmp(&b.track_number.unwrap_or(u32::MAX))
@@ -540,45 +644,63 @@ impl MusicLibrary {
                         .cmp(&b.display_title().to_ascii_lowercase())
                 })
         });
-        results
+        indices
     }
 
-    /// Returns tracks belonging to the given `view`, optional `group_key`, and search `query`,
-    /// sorted naturally for that view.
-    pub fn query_tracks(
+    /// Returns all tracks in a specific album, optionally scoped to an artist/genre/year,
+    /// sorted naturally by track number then title.
+    pub fn tracks_for_album(
+        &self,
+        parent_filter: Option<(LibraryView, &str)>,
+        album: &str,
+        query: &str,
+    ) -> Vec<&LibraryTrack> {
+        self.track_indices_for_album(parent_filter, album, query)
+            .into_iter()
+            .map(|i| &self.tracks[i])
+            .collect()
+    }
+
+    /// Returns indices into `self.tracks` matching `view`, optional `group_key`, and `query`.
+    pub fn query_track_indices(
         &self,
         view: LibraryView,
         group_key: Option<&str>,
         query: &str,
-    ) -> Vec<&LibraryTrack> {
+    ) -> Vec<usize> {
+        let q_lower = query.trim().to_ascii_lowercase();
         let group_lower = group_key.map(str::to_ascii_lowercase);
 
-        let mut results: Vec<&LibraryTrack> = self
+        let mut indices: Vec<usize> = self
             .tracks
             .iter()
-            .filter(|t| t.matches_query(query))
-            .filter(|t| match view {
+            .enumerate()
+            .filter(|(_, t)| t.matches_query_lower(&q_lower))
+            .filter(|(_, t)| match view {
                 LibraryView::Favorites => t.favorite,
                 LibraryView::MostPlayed => t.play_count > 0,
                 LibraryView::ByArtist => group_lower
                     .as_deref()
-                    .is_none_or(|g| t.display_artist().to_ascii_lowercase() == g),
+                    .is_none_or(|g| t.display_artist().eq_ignore_ascii_case(g)),
                 LibraryView::ByAlbum => group_lower
                     .as_deref()
-                    .is_none_or(|g| t.display_album().to_ascii_lowercase() == g),
+                    .is_none_or(|g| t.display_album().eq_ignore_ascii_case(g)),
                 LibraryView::ByGenre => group_lower
                     .as_deref()
-                    .is_none_or(|g| t.display_genre().to_ascii_lowercase() == g),
+                    .is_none_or(|g| t.display_genre().eq_ignore_ascii_case(g)),
                 LibraryView::ByYear => group_lower
                     .as_deref()
-                    .is_none_or(|g| t.display_year().to_ascii_lowercase() == g),
+                    .is_none_or(|g| t.display_year().eq_ignore_ascii_case(g)),
                 LibraryView::AllTracks | LibraryView::RecentlyAdded => true,
             })
+            .map(|(i, _)| i)
             .collect();
 
         match view {
             LibraryView::ByAlbum => {
-                results.sort_by(|a, b| {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &self.tracks[ai];
+                    let b = &self.tracks[bi];
                     a.track_number
                         .unwrap_or(u32::MAX)
                         .cmp(&b.track_number.unwrap_or(u32::MAX))
@@ -590,7 +712,9 @@ impl MusicLibrary {
                 });
             }
             LibraryView::ByArtist | LibraryView::ByGenre | LibraryView::ByYear => {
-                results.sort_by(|a, b| {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &self.tracks[ai];
+                    let b = &self.tracks[bi];
                     a.display_album()
                         .to_ascii_lowercase()
                         .cmp(&b.display_album().to_ascii_lowercase())
@@ -607,14 +731,18 @@ impl MusicLibrary {
                 });
             }
             LibraryView::MostPlayed => {
-                results.sort_by(|a, b| {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &self.tracks[ai];
+                    let b = &self.tracks[bi];
                     b.play_count
                         .cmp(&a.play_count)
                         .then_with(|| b.last_played_secs.cmp(&a.last_played_secs))
                 });
             }
             LibraryView::RecentlyAdded => {
-                results.sort_by(|a, b| {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &self.tracks[ai];
+                    let b = &self.tracks[bi];
                     b.date_added_secs
                         .cmp(&a.date_added_secs)
                         .then_with(|| {
@@ -625,7 +753,9 @@ impl MusicLibrary {
                 });
             }
             LibraryView::AllTracks | LibraryView::Favorites => {
-                results.sort_by(|a, b| {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &self.tracks[ai];
+                    let b = &self.tracks[bi];
                     a.display_artist()
                         .to_ascii_lowercase()
                         .cmp(&b.display_artist().to_ascii_lowercase())
@@ -648,7 +778,21 @@ impl MusicLibrary {
             }
         }
 
-        results
+        indices
+    }
+
+    /// Returns tracks belonging to the given `view`, optional `group_key`, and search `query`,
+    /// sorted naturally for that view.
+    pub fn query_tracks(
+        &self,
+        view: LibraryView,
+        group_key: Option<&str>,
+        query: &str,
+    ) -> Vec<&LibraryTrack> {
+        self.query_track_indices(view, group_key, query)
+            .into_iter()
+            .map(|i| &self.tracks[i])
+            .collect()
     }
 }
 
