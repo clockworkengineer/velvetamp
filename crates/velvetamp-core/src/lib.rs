@@ -289,6 +289,11 @@ mod tests {
         let mut session = SessionState {
             volume: 0.72,
             theme_id: "cyber".to_string(),
+            show_eq_drawer: true,
+            compact_mode: true,
+            window_size: Some([1024.0, 720.0]),
+            window_pos: Some([120.0, 80.0]),
+            window_maximized: false,
             ..Default::default()
         };
         session.dsp.speed = 1.25;

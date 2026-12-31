@@ -8,7 +8,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::library::LibraryView;
 use crate::playlist::RepeatMode;
 
-/// Persisted VelvetAmp user preferences and last session state.
+/// Persisted VelvetAmp user preferences, window layout, and last session state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionState {
@@ -20,7 +20,11 @@ pub struct SessionState {
     pub theme_id: String,
     pub visualizer_mode: String,
     pub show_remaining_time: bool,
+    pub show_eq_drawer: bool,
     pub compact_mode: bool,
+    pub window_size: Option<[f32; 2]>,
+    pub window_pos: Option<[f32; 2]>,
+    pub window_maximized: bool,
     pub active_tab: String,
     pub library_view: LibraryView,
     pub playlist_paths: Vec<PathBuf>,
@@ -39,7 +43,11 @@ impl Default for SessionState {
             theme_id: "velvet".to_string(),
             visualizer_mode: "spectrum".to_string(),
             show_remaining_time: false,
+            show_eq_drawer: false,
             compact_mode: false,
+            window_size: None,
+            window_pos: None,
+            window_maximized: false,
             active_tab: "playlist".to_string(),
             library_view: LibraryView::ByArtist,
             playlist_paths: Vec::new(),

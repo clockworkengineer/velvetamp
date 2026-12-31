@@ -24,6 +24,23 @@ use velvetamp_core::{
 use crate::theme::{ThemeId, ThemePalette, apply_theme};
 use crate::visualizer::{VisualizerMode, draw_visualizer};
 
+pub const DEFAULT_FULL_WINDOW_SIZE: [f32; 2] = [860.0, 680.0];
+pub const MIN_FULL_WINDOW_SIZE: [f32; 2] = [640.0, 320.0];
+pub const MINI_WINDOW_WIDTH: f32 = 680.0;
+pub const MINI_WINDOW_HEIGHT: f32 = 272.0;
+pub const MINI_WINDOW_EQ_HEIGHT: f32 = 468.0;
+
+pub fn mini_window_size(eq_open: bool) -> [f32; 2] {
+    [
+        MINI_WINDOW_WIDTH,
+        if eq_open {
+            MINI_WINDOW_EQ_HEIGHT
+        } else {
+            MINI_WINDOW_HEIGHT
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum MainTab {
     #[default]
@@ -112,6 +129,10 @@ pub struct VelvetAmpApp {
     show_eq_drawer: bool,
     show_remaining_time: bool,
     compact_mode: bool,
+    saved_full_window_size: [f32; 2],
+    saved_window_pos: Option<[f32; 2]>,
+    saved_full_maximized: bool,
+    applied_window_mode: Option<(bool, bool)>,
     show_shortcuts_modal: bool,
     inspector_track_idx: Option<usize>,
     status_toast: Option<String>,
@@ -130,7 +151,11 @@ impl VelvetAmpApp {
         let mut theme_id = ThemeId::VelvetMidnight;
         let mut visualizer_mode = VisualizerMode::Spectrum;
         let mut show_remaining_time = false;
+        let mut show_eq_drawer = false;
         let mut compact_mode = false;
+        let mut saved_full_window_size = DEFAULT_FULL_WINDOW_SIZE;
+        let mut saved_window_pos = None;
+        let mut saved_full_maximized = false;
         let mut active_tab = MainTab::Playlist;
         let mut library_view = LibraryView::ByArtist;
         let mut restored_favorites: HashSet<PathBuf> = HashSet::new();
@@ -157,7 +182,16 @@ impl VelvetAmpApp {
             theme_id = ThemeId::from_id_str(&session.theme_id);
             visualizer_mode = VisualizerMode::from_id_str(&session.visualizer_mode);
             show_remaining_time = session.show_remaining_time;
+            show_eq_drawer = session.show_eq_drawer;
             compact_mode = session.compact_mode;
+            if let Some([w, h]) = session.window_size {
+                saved_full_window_size = [
+                    w.max(MIN_FULL_WINDOW_SIZE[0]),
+                    h.max(MIN_FULL_WINDOW_SIZE[1]),
+                ];
+            }
+            saved_window_pos = session.window_pos;
+            saved_full_maximized = session.window_maximized;
             active_tab = MainTab::from_id_str(&session.active_tab);
             library_view = session.library_view;
             restored_favorites = session.favorite_paths.into_iter().collect();
@@ -181,9 +215,13 @@ impl VelvetAmpApp {
             theme_id,
             applied_theme: None,
             visualizer_mode,
-            show_eq_drawer: false,
+            show_eq_drawer,
             show_remaining_time,
             compact_mode,
+            saved_full_window_size,
+            saved_window_pos,
+            saved_full_maximized,
+            applied_window_mode: Some((compact_mode, show_eq_drawer)),
             show_shortcuts_modal: false,
             inspector_track_idx: None,
             status_toast: None,
@@ -246,7 +284,11 @@ impl VelvetAmpApp {
             theme_id: self.theme_id.id_str().to_string(),
             visualizer_mode: self.visualizer_mode.id_str().to_string(),
             show_remaining_time: self.show_remaining_time,
+            show_eq_drawer: self.show_eq_drawer,
             compact_mode: self.compact_mode,
+            window_size: Some(self.saved_full_window_size),
+            window_pos: self.saved_window_pos,
+            window_maximized: self.saved_full_maximized,
             active_tab: self.active_tab.id_str().to_string(),
             library_view: self.library_view,
             playlist_paths: self
@@ -707,6 +749,72 @@ impl VelvetAmpApp {
         }
     }
 
+    /// Captures live window size, outer position, and maximized state while in Full mode
+    /// so the exact window layout can be restored after Mini mode or across app restarts.
+    fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        ctx.input(|i| {
+            let vp = i.viewport();
+            if vp.minimized == Some(true) {
+                return;
+            }
+            if let Some(outer) = vp.outer_rect {
+                let x = outer.min.x;
+                let y = outer.min.y;
+                if x.is_finite() && y.is_finite() && x > -4000.0 && y > -4000.0 {
+                    self.saved_window_pos = Some([x, y]);
+                }
+            }
+            if !self.compact_mode {
+                let maximized = vp.maximized.unwrap_or(false);
+                self.saved_full_maximized = maximized;
+                if !maximized
+                    && let Some(inner) = vp.inner_rect
+                {
+                    let w = inner.width();
+                    let h = inner.height();
+                    if w >= MIN_FULL_WINDOW_SIZE[0] && h >= MIN_FULL_WINDOW_SIZE[1] {
+                        self.saved_full_window_size = [w, h];
+                    }
+                }
+            }
+        });
+    }
+
+    /// Applies OS window resizing and fixed-size locking when switching between
+    /// Full mode and Mini window mode (or when toggling EQ inside Mini mode).
+    fn sync_window_mode(&mut self, ctx: &egui::Context) {
+        let desired = (self.compact_mode, self.show_eq_drawer);
+        if self.applied_window_mode == Some(desired) {
+            return;
+        }
+        let was_compact = self.applied_window_mode.is_some_and(|(c, _)| c);
+        self.applied_window_mode = Some(desired);
+
+        if self.compact_mode {
+            let mini = mini_window_size(self.show_eq_drawer);
+            let mini_vec = vec2(mini[0], mini[1]);
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(mini_vec));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(mini_vec));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(mini_vec));
+        } else if was_compact {
+            ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(
+                MIN_FULL_WINDOW_SIZE[0],
+                MIN_FULL_WINDOW_SIZE[1],
+            )));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(10_000.0, 10_000.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                self.saved_full_window_size[0],
+                self.saved_full_window_size[1],
+            )));
+            if self.saved_full_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
@@ -850,9 +958,14 @@ impl VelvetAmpApp {
                         } else {
                             p.bg_elevated
                         };
+                        let mini_label = if self.compact_mode { "Full" } else { "Mini" };
                         if ui
-                            .add(Button::new("Mini").fill(mini_fill).min_size(vec2(40.0, 24.0)))
-                            .on_hover_text("Toggle Compact Mode (C)")
+                            .add(
+                                Button::new(mini_label)
+                                    .fill(mini_fill)
+                                    .min_size(vec2(40.0, 24.0)),
+                            )
+                            .on_hover_text("Toggle Fixed-Size Mini Window / Full Window (C)")
                             .clicked()
                         {
                             self.compact_mode = !self.compact_mode;
@@ -2806,6 +2919,7 @@ impl eframe::App for VelvetAmpApp {
         }
 
         // Advance playback state (sleep timer, A-B loop, auto-next) and poll background scans.
+        self.track_window_geometry(ctx);
         self.controller.tick();
         self.poll_active_scan();
         self.handle_dropped_files(ctx);
@@ -2998,6 +3112,7 @@ impl eframe::App for VelvetAmpApp {
             });
 
         self.render_modals(ctx, palette);
+        self.sync_window_mode(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
