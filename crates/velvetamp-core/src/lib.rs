@@ -7,22 +7,23 @@ pub mod m3u;
 pub mod playlist;
 pub mod session;
 pub mod state;
+pub mod storage;
 pub mod track;
 
 pub use backend::AudioBackend;
-pub use controller::{PlayerController, scan_audio_directory};
+pub use controller::{PlayerController, scan_audio_directory, walk_audio_directory};
 pub use dsp::{
     DspSettings, EQ_BAND_FREQS, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, EqualizerSettings,
 };
 pub use error::{CoreError, CoreResult};
 pub use library::{LibraryGroup, LibraryTrack, LibraryView, MusicLibrary};
 pub use m3u::{export_m3u_string, is_m3u_path, load_m3u_file, parse_m3u_str, save_m3u_file};
-pub use playlist::{Playlist, PlaylistSortKey, RepeatMode};
+pub use playlist::{Playlist, PlaylistSortKey, RepeatMode, remap_moved_index};
 pub use session::SessionState;
 pub use state::{AbLoop, AudioLevels, PlaybackState, PlayerCommand, PlayerSnapshot, SleepTimer};
 pub use track::{
-    AudioFormat, SUPPORTED_EXTENSIONS, Track, TrackId, TrackMetadata, format_duration,
-    format_file_size, is_supported_audio_path,
+    AudioFormat, SUPPORTED_EXTENSIONS, Track, TrackId, TrackMetadata, cmp_ascii_ci,
+    format_duration, format_file_size, is_supported_audio_path,
 };
 
 #[cfg(test)]

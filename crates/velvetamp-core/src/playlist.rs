@@ -259,23 +259,11 @@ impl Playlist {
         let track = self.tracks.remove(from);
         self.tracks.insert(to, track);
 
-        let remap = |cur: usize| {
-            if cur == from {
-                to
-            } else if from < cur && cur <= to {
-                cur - 1
-            } else if to <= cur && cur < from {
-                cur + 1
-            } else {
-                cur
-            }
-        };
-
         if let Some(cur) = self.current_index {
-            self.current_index = Some(remap(cur));
+            self.current_index = Some(remap_moved_index(cur, from, to));
         }
         for q in &mut self.up_next {
-            *q = remap(*q);
+            *q = remap_moved_index(*q, from, to);
         }
 
         if self.shuffle {
@@ -290,42 +278,18 @@ impl Playlist {
         let current_id = self.current_track().map(|t| t.id);
 
         self.tracks.sort_by(|a, b| match key {
-            PlaylistSortKey::Title => a
-                .display_title()
-                .to_ascii_lowercase()
-                .cmp(&b.display_title().to_ascii_lowercase()),
+            PlaylistSortKey::Title => a.metadata.cmp_title(&a.path, &b.metadata, &b.path),
             PlaylistSortKey::Artist => a
-                .display_artist()
-                .to_ascii_lowercase()
-                .cmp(&b.display_artist().to_ascii_lowercase())
-                .then_with(|| {
-                    a.display_album()
-                        .to_ascii_lowercase()
-                        .cmp(&b.display_album().to_ascii_lowercase())
-                })
-                .then_with(|| a.metadata.track_number.cmp(&b.metadata.track_number)),
+                .metadata
+                .cmp_artist_album_track_title(&a.path, &b.metadata, &b.path),
             PlaylistSortKey::Album => a
-                .display_album()
-                .to_ascii_lowercase()
-                .cmp(&b.display_album().to_ascii_lowercase())
-                .then_with(|| a.metadata.track_number.cmp(&b.metadata.track_number))
-                .then_with(|| {
-                    a.display_title()
-                        .to_ascii_lowercase()
-                        .cmp(&b.display_title().to_ascii_lowercase())
-                }),
+                .metadata
+                .cmp_album_track_title(&a.path, &b.metadata, &b.path),
             PlaylistSortKey::Duration => a.metadata.duration.cmp(&b.metadata.duration),
             PlaylistSortKey::Format => a.format.label().cmp(b.format.label()),
-            PlaylistSortKey::TrackNumber => a
-                .metadata
-                .track_number
-                .unwrap_or(u32::MAX)
-                .cmp(&b.metadata.track_number.unwrap_or(u32::MAX))
-                .then_with(|| {
-                    a.display_title()
-                        .to_ascii_lowercase()
-                        .cmp(&b.display_title().to_ascii_lowercase())
-                }),
+            PlaylistSortKey::TrackNumber => {
+                a.metadata.cmp_track_title(&a.path, &b.metadata, &b.path)
+            }
         });
 
         self.current_index = current_id.and_then(|id| self.tracks.iter().position(|t| t.id == id));
@@ -506,5 +470,19 @@ impl Playlist {
             indices.swap(0, pos);
         }
         self.shuffle_order = indices;
+    }
+}
+
+/// Computes the new position of `index` after an element is moved from `from` to `to`.
+#[inline]
+pub fn remap_moved_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
     }
 }

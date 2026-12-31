@@ -2,8 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, TextEdit, vec2,
+    self, Align, Button, Color32, Layout, RichText, ScrollArea, Sense, TextEdit, vec2,
 };
 use velvetamp_core::{
     LibraryGroup, LibraryTrack, LibraryView, MusicLibrary, Track, format_duration,
@@ -11,6 +10,9 @@ use velvetamp_core::{
 
 use crate::app::VelvetAmpApp;
 use crate::theme::ThemePalette;
+use crate::ui::{
+    card_frame, favorite_star_button, format_track_summary, list_row_frame, toggle_fill,
+};
 
 /// Hierarchical navigation level inside the Windows Media Player–style Music Library.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -235,16 +237,9 @@ impl VelvetAmpApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let count = self.library.len();
-                let total = format_duration(self.library.total_duration());
-                ui.label(
-                    RichText::new(format!(
-                        "{count} {}  •  {total}",
-                        if count == 1 { "track" } else { "tracks" }
-                    ))
-                    .size(12.0)
-                    .color(p.text_muted),
-                );
+                let summary =
+                    format_track_summary(self.library.len(), self.library.total_duration());
+                ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
             });
         });
 
@@ -254,11 +249,7 @@ impl VelvetAmpApp {
         ui.horizontal_wrapped(|ui| {
             for &view in LibraryView::ALL {
                 let selected = self.library_view == view;
-                let fill = if selected {
-                    p.accent_primary
-                } else {
-                    p.bg_elevated
-                };
+                let fill = toggle_fill(selected, p);
                 if ui
                     .add(
                         Button::new(RichText::new(view.label()).size(11.5).color(if selected {
@@ -280,12 +271,7 @@ impl VelvetAmpApp {
 
         ui.add_space(8.0);
 
-        Frame::new()
-            .fill(p.bg_surface)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
+        card_frame(p, 10).show(ui, |ui| {
                 if self.library.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label(
@@ -648,20 +634,8 @@ fn render_virtualized_groups<Id: std::hash::Hash>(
             for i in row_range {
                 let group = &groups[i];
                 let is_checked = selected_keys.contains(&group.key);
-                let bg = if is_checked {
-                    p.bg_row_active
-                } else if i % 2 == 0 {
-                    p.bg_surface
-                } else {
-                    p.bg_row_alt
-                };
-
                 let mut open_clicked = false;
-                Frame::new()
-                    .fill(bg)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
+                list_row_frame(is_checked, i, 10, 6, p).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let mut checked = is_checked;
                             if ui.checkbox(&mut checked, "").changed() {
@@ -683,27 +657,13 @@ fn render_virtualized_groups<Id: std::hash::Hash>(
                                         )
                                         .truncate(),
                                     );
+                                    let count_dur = format_track_summary(
+                                        group.track_count,
+                                        group.total_duration,
+                                    );
                                     let meta = match group.subtitle.as_deref() {
-                                        Some(s) if !s.is_empty() => format!(
-                                            "{s}  •  {} {}  •  {}",
-                                            group.track_count,
-                                            if group.track_count == 1 {
-                                                "track"
-                                            } else {
-                                                "tracks"
-                                            },
-                                            format_duration(group.total_duration)
-                                        ),
-                                        _ => format!(
-                                            "{} {}  •  {}",
-                                            group.track_count,
-                                            if group.track_count == 1 {
-                                                "track"
-                                            } else {
-                                                "tracks"
-                                            },
-                                            format_duration(group.total_duration)
-                                        ),
+                                        Some(s) if !s.is_empty() => format!("{s}  •  {count_dur}"),
+                                        _ => count_dur,
                                     };
                                     ui.label(RichText::new(meta).size(11.0).color(p.text_muted));
                                 })
@@ -767,19 +727,8 @@ fn render_virtualized_tracks(
                 };
                 let key = track.path.to_string_lossy().into_owned();
                 let is_checked = selected_keys.contains(&key);
-                let row_bg = if is_checked {
-                    p.bg_row_active
-                } else if pos % 2 == 0 {
-                    p.bg_surface
-                } else {
-                    p.bg_row_alt
-                };
 
-                let resp = Frame::new()
-                    .fill(row_bg)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
+                let resp = list_row_frame(is_checked, pos, 8, 5, p).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let mut checked = is_checked;
                             if ui.checkbox(&mut checked, "").changed() {
@@ -791,6 +740,7 @@ fn render_virtualized_tracks(
                             }
 
                             let num = track
+                                .metadata
                                 .track_number
                                 .map(|n| format!("{n:02}"))
                                 .unwrap_or_else(|| format!("{:02}", pos + 1));
@@ -801,20 +751,7 @@ fn render_virtualized_tracks(
                                     .color(p.text_muted),
                             );
 
-                            let star = if track.favorite { "★" } else { "☆" };
-                            let star_col = if track.favorite {
-                                p.accent_secondary
-                            } else {
-                                p.text_muted
-                            };
-                            if ui
-                                .add(
-                                    egui::Label::new(RichText::new(star).size(13.5).color(star_col))
-                                        .sense(Sense::click()),
-                                )
-                                .on_hover_text("Toggle Favorite")
-                                .clicked()
-                            {
+                            if favorite_star_button(ui, track.favorite, 13.5, p) {
                                 *toggle_fav_path = Some((track.path.clone(), !track.favorite));
                             }
 

@@ -1,11 +1,15 @@
+use std::cmp::Ordering as CmpOrdering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 static NEXT_TRACK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// File extensions supported by VelvetAmp.
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "mp2", "mp1", "mpeg", "flac", "wav", "ogg", "m4a", "aac"];
+pub const SUPPORTED_EXTENSIONS: &[&str] =
+    &["mp3", "mp2", "mp1", "mpeg", "flac", "wav", "ogg", "m4a", "aac"];
 
 /// Unique identifier for a track loaded into a playlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,8 +77,27 @@ pub fn is_supported_audio_path(path: &Path) -> bool {
     AudioFormat::from_path(path).is_supported()
 }
 
+mod option_duration_ms {
+    use std::time::Duration;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Option<Duration>, ser: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(d) => ser.serialize_some(&(d.as_millis() as u64)),
+            None => ser.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Duration>, D::Error> {
+        let opt = Option::<u64>::deserialize(de)?;
+        Ok(opt.map(Duration::from_millis))
+    }
+}
+
 /// Rich tag and stream metadata extracted from an audio file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Shared as the single source of truth by both `Track` and `LibraryTrack`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackMetadata {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -83,12 +106,129 @@ pub struct TrackMetadata {
     pub comment: Option<String>,
     pub year: Option<u32>,
     pub track_number: Option<u32>,
+    #[serde(rename = "duration_ms", with = "option_duration_ms", default)]
     pub duration: Option<Duration>,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate_hz: Option<u32>,
     pub channels: Option<u8>,
     pub file_size_bytes: Option<u64>,
     pub has_cover_art: bool,
+}
+
+impl TrackMetadata {
+    pub fn display_title(&self, path: &Path) -> String {
+        if let Some(title) = self.title.as_deref().map(str::trim)
+            && !title.is_empty()
+        {
+            return title.to_string();
+        }
+        path.file_stem()
+            .or_else(|| path.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown Track")
+            .to_string()
+    }
+
+    pub fn display_artist(&self) -> &str {
+        trimmed_or(&self.artist, "Unknown Artist")
+    }
+
+    pub fn display_album(&self) -> &str {
+        trimmed_or(&self.album, "Unknown Album")
+    }
+
+    pub fn display_genre(&self) -> &str {
+        trimmed_or(&self.genre, "Unknown Genre")
+    }
+
+    pub fn display_year(&self) -> String {
+        self.year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| "Unknown Year".to_string())
+    }
+
+    pub fn formatted_duration(&self) -> String {
+        self.duration
+            .map(format_duration)
+            .unwrap_or_else(|| "--:--".to_string())
+    }
+
+    /// Allocation-free case-insensitive search against a pre-lowercased query string.
+    pub fn matches_query_lower(&self, path: &Path, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        if let Some(title) = self.title.as_deref().map(str::trim)
+            && !title.is_empty()
+            && contains_ignore_ascii_case(title, query_lower)
+        {
+            return true;
+        }
+        if let Some(y) = self.year
+            && contains_ignore_ascii_case(&y.to_string(), query_lower)
+        {
+            return true;
+        }
+        contains_ignore_ascii_case(self.display_artist(), query_lower)
+            || contains_ignore_ascii_case(self.display_album(), query_lower)
+            || contains_ignore_ascii_case(self.display_genre(), query_lower)
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| contains_ignore_ascii_case(n, query_lower))
+    }
+
+    pub fn cmp_title(&self, path: &Path, other: &Self, other_path: &Path) -> CmpOrdering {
+        let a = self.title_str(path);
+        let b = other.title_str(other_path);
+        cmp_ascii_ci(a, b)
+    }
+
+    pub fn cmp_track_title(&self, path: &Path, other: &Self, other_path: &Path) -> CmpOrdering {
+        self.track_number
+            .unwrap_or(u32::MAX)
+            .cmp(&other.track_number.unwrap_or(u32::MAX))
+            .then_with(|| self.cmp_title(path, other, other_path))
+    }
+
+    pub fn cmp_album_track_title(
+        &self,
+        path: &Path,
+        other: &Self,
+        other_path: &Path,
+    ) -> CmpOrdering {
+        cmp_ascii_ci(self.display_album(), other.display_album())
+            .then_with(|| self.cmp_track_title(path, other, other_path))
+    }
+
+    pub fn cmp_artist_album_track_title(
+        &self,
+        path: &Path,
+        other: &Self,
+        other_path: &Path,
+    ) -> CmpOrdering {
+        cmp_ascii_ci(self.display_artist(), other.display_artist())
+            .then_with(|| self.cmp_album_track_title(path, other, other_path))
+    }
+
+    fn title_str<'a>(&'a self, path: &'a Path) -> &'a str {
+        if let Some(t) = self.title.as_deref().map(str::trim)
+            && !t.is_empty()
+        {
+            return t;
+        }
+        path.file_stem()
+            .or_else(|| path.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown Track")
+    }
+}
+
+fn trimmed_or<'a>(opt: &'a Option<String>, fallback: &'a str) -> &'a str {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
 }
 
 /// An audio track in a playlist.
@@ -103,15 +243,7 @@ pub struct Track {
 
 impl Track {
     pub fn from_path(path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        let format = AudioFormat::from_path(&path);
-        Self {
-            id: TrackId::next(),
-            path,
-            format,
-            metadata: TrackMetadata::default(),
-            favorite: false,
-        }
+        Self::with_metadata(path, TrackMetadata::default())
     }
 
     pub fn with_metadata(path: impl Into<PathBuf>, metadata: TrackMetadata) -> Self {
@@ -127,51 +259,23 @@ impl Track {
     }
 
     pub fn display_title(&self) -> String {
-        if let Some(title) = self.metadata.title.as_deref().map(str::trim)
-            && !title.is_empty()
-        {
-            return title.to_string();
-        }
-        self.path
-            .file_stem()
-            .or_else(|| self.path.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown Track")
-            .to_string()
+        self.metadata.display_title(&self.path)
     }
 
     pub fn display_artist(&self) -> &str {
-        self.metadata
-            .artist
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Unknown Artist")
+        self.metadata.display_artist()
     }
 
     pub fn display_album(&self) -> &str {
-        self.metadata
-            .album
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Unknown Album")
+        self.metadata.display_album()
     }
 
     pub fn display_genre(&self) -> &str {
-        self.metadata
-            .genre
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Unknown Genre")
+        self.metadata.display_genre()
     }
 
     pub fn formatted_duration(&self) -> String {
-        self.metadata
-            .duration
-            .map(format_duration)
-            .unwrap_or_else(|| "--:--".to_string())
+        self.metadata.formatted_duration()
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
@@ -179,30 +283,24 @@ impl Track {
         if q.is_empty() {
             return true;
         }
-        let q_lower = q.to_ascii_lowercase();
-        self.matches_query_lower(&q_lower)
+        self.matches_query_lower(&q.to_ascii_lowercase())
     }
 
-    /// Allocation-free case-insensitive search against a pre-lowercased query string.
     pub fn matches_query_lower(&self, query_lower: &str) -> bool {
-        if query_lower.is_empty() {
-            return true;
-        }
-        if let Some(title) = self.metadata.title.as_deref().map(str::trim)
-            && !title.is_empty()
-            && contains_ignore_ascii_case(title, query_lower)
-        {
-            return true;
-        }
-        contains_ignore_ascii_case(self.display_artist(), query_lower)
-            || contains_ignore_ascii_case(self.display_album(), query_lower)
-            || contains_ignore_ascii_case(self.display_genre(), query_lower)
-            || self
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| contains_ignore_ascii_case(n, query_lower))
+        self.metadata.matches_query_lower(&self.path, query_lower)
     }
+}
+
+/// Allocation-free ASCII case-insensitive lexicographical comparison.
+#[inline]
+pub fn cmp_ascii_ci(a: &str, b: &str) -> CmpOrdering {
+    for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != CmpOrdering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII lowercase).

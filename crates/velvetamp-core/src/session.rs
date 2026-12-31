@@ -1,12 +1,12 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dsp::DspSettings;
-use crate::error::{CoreError, CoreResult};
+use crate::error::CoreResult;
 use crate::library::LibraryView;
 use crate::playlist::RepeatMode;
+use crate::storage::{config_file_path, load_json, save_json_atomic};
 
 /// Persisted VelvetAmp user preferences, window layout, and last session state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,31 +60,14 @@ impl Default for SessionState {
 impl SessionState {
     /// Returns the default OS-appropriate path for `session.json`.
     pub fn default_path() -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        let base = std::env::var_os("APPDATA").map(PathBuf::from);
-        #[cfg(not(target_os = "windows"))]
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-
-        base.map(|dir| dir.join("VelvetAmp").join("session.json"))
+        config_file_path("session.json")
     }
 
     pub fn load_from_path(path: &Path) -> CoreResult<Self> {
-        let data = fs::read_to_string(path)?;
-        serde_json::from_str(&data)
-            .map_err(|e| CoreError::Serialization(format!("failed to parse session: {e}")))
+        load_json(path, "session")
     }
 
     pub fn save_to_path(&self, path: &Path) -> CoreResult<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_vec(self)
-            .map_err(|e| CoreError::Serialization(format!("failed to serialize session: {e}")))?;
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)?;
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        save_json_atomic(path, self, "session")
     }
 }

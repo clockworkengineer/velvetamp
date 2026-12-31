@@ -1,8 +1,9 @@
-use eframe::egui::{self, Align, ComboBox, CornerRadius, Frame, Layout, Margin, RichText, Slider, Stroke};
+use eframe::egui::{self, Align, ComboBox, Layout, RichText, Slider};
 use velvetamp_core::{EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlayerCommand, PlayerSnapshot};
 
 use crate::app::VelvetAmpApp;
 use crate::theme::ThemePalette;
+use crate::ui::card_frame;
 
 impl VelvetAmpApp {
     pub(crate) fn render_eq_drawer(
@@ -11,12 +12,7 @@ impl VelvetAmpApp {
         snap: &PlayerSnapshot,
         p: ThemePalette,
     ) {
-        Frame::new()
-            .fill(p.bg_surface)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
+        card_frame(p, 12).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("10-BAND GRAPHIC EQUALIZER & DSP")

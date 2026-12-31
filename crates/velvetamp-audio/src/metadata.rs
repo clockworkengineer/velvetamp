@@ -2,9 +2,10 @@ use std::fs;
 use std::path::Path;
 
 use image::imageops::FilterType;
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::prelude::Accessor;
+use lofty::tag::Tag;
 use velvetamp_core::{Track, TrackMetadata};
 
 /// Decoded RGBA album cover artwork ready for GPU texture upload.
@@ -47,10 +48,7 @@ pub fn read_track_from_path(path: &Path) -> Track {
         metadata.sample_rate_hz = props.sample_rate();
         metadata.channels = props.channels();
 
-        if let Some(tag) = tagged_file
-            .primary_tag()
-            .or_else(|| tagged_file.first_tag())
-        {
+        if let Some(tag) = primary_or_first_tag(&tagged_file) {
             metadata.title = tag.title().map(|s| s.into_owned());
             metadata.artist = tag.artist().map(|s| s.into_owned());
             metadata.album = tag.album().map(|s| s.into_owned());
@@ -72,9 +70,7 @@ pub fn read_track_from_path(path: &Path) -> Track {
 pub fn extract_cover_art(path: &Path, max_dim: u32) -> Option<CoverArt> {
     // 1. Try embedded tag picture via lofty.
     if let Ok(tagged_file) = lofty::read_from_path(path)
-        && let Some(tag) = tagged_file
-            .primary_tag()
-            .or_else(|| tagged_file.first_tag())
+        && let Some(tag) = primary_or_first_tag(&tagged_file)
     {
         let pic = tag
             .pictures()
@@ -103,6 +99,10 @@ pub fn extract_cover_art(path: &Path, max_dim: u32) -> Option<CoverArt> {
     }
 
     None
+}
+
+fn primary_or_first_tag(tagged: &TaggedFile) -> Option<&Tag> {
+    tagged.primary_tag().or_else(|| tagged.first_tag())
 }
 
 fn decode_cover_bytes(bytes: &[u8], max_dim: u32) -> Option<CoverArt> {

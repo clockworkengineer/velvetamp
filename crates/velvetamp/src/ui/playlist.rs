@@ -1,14 +1,15 @@
 use eframe::egui::{
-    self, Align, Button, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, vec2,
+    self, Align, Button, Layout, RichText, ScrollArea, Sense, TextEdit, vec2,
 };
 use velvetamp_core::{
-    PlaybackState, PlayerCommand, PlayerSnapshot, Playlist, PlaylistSortKey, format_duration,
+    PlaybackState, PlayerCommand, PlayerSnapshot, Playlist, PlaylistSortKey,
 };
 
 use crate::app::VelvetAmpApp;
 use crate::theme::ThemePalette;
-use crate::ui::badge;
+use crate::ui::{
+    badge, card_frame, favorite_star_button, format_track_summary, list_row_frame, toggle_fill,
+};
 
 /// Cached filtered playlist indices invalidated only when playlist data or filter changes.
 #[derive(Default)]
@@ -111,11 +112,7 @@ impl VelvetAmpApp {
 
             ui.separator();
 
-            let fav_fill = if self.favorites_only {
-                p.accent_primary
-            } else {
-                p.bg_elevated
-            };
+            let fav_fill = toggle_fill(self.favorites_only, p);
             if ui
                 .add(Button::new("★").fill(fav_fill).min_size(vec2(26.0, 24.0)))
                 .on_hover_text("Filter Favorites Only")
@@ -147,27 +144,17 @@ impl VelvetAmpApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let count = self.controller.playlist().len();
-                let total = format_duration(self.controller.playlist().total_duration());
-                ui.label(
-                    RichText::new(format!(
-                        "{count} {}  •  {total}",
-                        if count == 1 { "track" } else { "tracks" }
-                    ))
-                    .size(12.0)
-                    .color(p.text_muted),
+                let summary = format_track_summary(
+                    self.controller.playlist().len(),
+                    self.controller.playlist().total_duration(),
                 );
+                ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
             });
         });
 
         ui.add_space(8.0);
 
-        Frame::new()
-            .fill(p.bg_surface)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
+        card_frame(p, 8).show(ui, |ui| {
                 if self.controller.playlist().is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label(
@@ -226,19 +213,9 @@ impl VelvetAmpApp {
                             };
                             let is_current = snap.current_index == Some(idx);
                             let queue_pos = self.controller.playlist().queue_position(idx);
-                            let row_bg = if is_current {
-                                p.bg_row_active
-                            } else if idx % 2 == 0 {
-                                p.bg_surface
-                            } else {
-                                p.bg_row_alt
-                            };
 
-                            let frame_resp = Frame::new()
-                                .fill(row_bg)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
+                            let frame_resp =
+                                list_row_frame(is_current, idx, 10, 5, p).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let num_text = if is_current
                                             && snap.state == PlaybackState::Playing
@@ -258,24 +235,7 @@ impl VelvetAmpApp {
                                                 }),
                                         );
 
-                                        let star = if track.favorite { "★" } else { "☆" };
-                                        let star_color = if track.favorite {
-                                            p.accent_secondary
-                                        } else {
-                                            p.text_muted
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(star)
-                                                        .size(14.0)
-                                                        .color(star_color),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_text("Toggle Favorite")
-                                            .clicked()
-                                        {
+                                        if favorite_star_button(ui, track.favorite, 14.0, p) {
                                             favorite_clicked = Some(idx);
                                         }
 

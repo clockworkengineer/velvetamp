@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense,
-    Slider, Stroke, pos2, vec2,
+    self, Align, Button, Color32, CornerRadius, Layout, Rect, RichText, Sense, Slider, Stroke,
+    pos2, vec2,
 };
 use velvetamp_core::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, format_duration};
 
 use crate::app::VelvetAmpApp;
 use crate::theme::{ThemeId, ThemePalette};
-use crate::ui::{badge, channel_label, draw_cover_art};
+use crate::ui::{badge, card_frame, channel_label, draw_cover_art, toggle_fill};
 use crate::visualizer::draw_visualizer;
 
 impl VelvetAmpApp {
@@ -18,12 +18,7 @@ impl VelvetAmpApp {
         snap: &PlayerSnapshot,
         p: ThemePalette,
     ) {
-        Frame::new()
-            .fill(p.bg_surface)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
+        card_frame(p, 14).show(ui, |ui| {
                 // Header row: Brand + stream badges + utility buttons
                 ui.horizontal(|ui| {
                     ui.label(
@@ -57,11 +52,7 @@ impl VelvetAmpApp {
                             self.show_shortcuts_modal = !self.show_shortcuts_modal;
                         }
 
-                        let mini_fill = if self.compact_mode {
-                            p.accent_primary
-                        } else {
-                            p.bg_elevated
-                        };
+                        let mini_fill = toggle_fill(self.compact_mode, p);
                         let mini_label = if self.compact_mode { "Full" } else { "Mini" };
                         if ui
                             .add(
@@ -127,11 +118,7 @@ impl VelvetAmpApp {
 
                         let eq_active = self.show_eq_drawer
                             || (snap.dsp.eq.enabled && !snap.dsp.eq.is_flat());
-                        let eq_fill = if self.show_eq_drawer {
-                            p.accent_primary
-                        } else {
-                            p.bg_elevated
-                        };
+                        let eq_fill = toggle_fill(self.show_eq_drawer, p);
                         if ui
                             .add(
                                 Button::new(RichText::new("EQ").strong().color(if eq_active {
@@ -388,11 +375,7 @@ impl VelvetAmpApp {
 
                     ui.separator();
 
-                    let shuffle_fill = if snap.shuffle {
-                        p.accent_primary
-                    } else {
-                        p.bg_elevated
-                    };
+                    let shuffle_fill = toggle_fill(snap.shuffle, p);
                     if ui
                         .add(Button::new("🔀").fill(shuffle_fill).min_size(vec2(34.0, 30.0)))
                         .on_hover_text("Toggle Shuffle (S)")
@@ -401,11 +384,7 @@ impl VelvetAmpApp {
                         let _ = self.controller.execute(PlayerCommand::ToggleShuffle);
                     }
 
-                    let repeat_fill = if snap.repeat != RepeatMode::Off {
-                        p.accent_primary
-                    } else {
-                        p.bg_elevated
-                    };
+                    let repeat_fill = toggle_fill(snap.repeat != RepeatMode::Off, p);
                     if ui
                         .add(
                             Button::new(format!("🔁 {}", snap.repeat.label()))
@@ -432,11 +411,7 @@ impl VelvetAmpApp {
                     }
 
                     let speed_str = format!("{:.2}x", snap.dsp.speed);
-                    let speed_fill = if (snap.dsp.speed - 1.0).abs() > 0.01 {
-                        p.accent_primary
-                    } else {
-                        p.bg_elevated
-                    };
+                    let speed_fill = toggle_fill((snap.dsp.speed - 1.0).abs() > 0.01, p);
                     if ui
                         .add(Button::new(speed_str).fill(speed_fill).min_size(vec2(46.0, 30.0)))
                         .on_hover_text("Click to reset speed to 1.0x (open EQ for fine control)")

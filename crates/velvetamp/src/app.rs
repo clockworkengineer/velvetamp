@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Button, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin,
-    ProgressBar, RichText, Stroke, TextureHandle, TextureOptions, ViewportCommand, vec2,
+    self, Align, Button, Color32, ColorImage, Frame, Key, Layout, Margin, ProgressBar, RichText,
+    TextureHandle, TextureOptions, ViewportCommand, vec2,
 };
 use velvetamp_audio::{RodioBackend, extract_cover_art, read_track_from_path};
 use velvetamp_core::{
@@ -18,6 +18,7 @@ use crate::scanner::{ActiveScan, BackgroundLibrarySaver, ScanEvent, spawn_folder
 use crate::theme::{ThemeId, apply_theme};
 use crate::ui::library::{LibraryNavLevel, LibraryScreenCache};
 use crate::ui::playlist::PlaylistFilterCache;
+use crate::ui::{banner_frame, toggle_fill};
 use crate::visualizer::VisualizerMode;
 
 pub const DEFAULT_FULL_WINDOW_SIZE: [f32; 2] = [860.0, 680.0];
@@ -25,6 +26,10 @@ pub const MIN_FULL_WINDOW_SIZE: [f32; 2] = [640.0, 320.0];
 pub const MINI_WINDOW_WIDTH: f32 = 680.0;
 pub const MINI_WINDOW_HEIGHT: f32 = 272.0;
 pub const MINI_WINDOW_EQ_HEIGHT: f32 = 468.0;
+
+pub fn is_valid_window_pos([x, y]: [f32; 2]) -> bool {
+    x.is_finite() && y.is_finite() && x > -4000.0 && y > -4000.0
+}
 
 pub fn mini_window_size(eq_open: bool) -> [f32; 2] {
     [
@@ -661,10 +666,9 @@ impl VelvetAmpApp {
                 return;
             }
             if let Some(outer) = vp.outer_rect {
-                let x = outer.min.x;
-                let y = outer.min.y;
-                if x.is_finite() && y.is_finite() && x > -4000.0 && y > -4000.0 {
-                    self.saved_window_pos = Some([x, y]);
+                let pos = [outer.min.x, outer.min.y];
+                if is_valid_window_pos(pos) {
+                    self.saved_window_pos = Some(pos);
                 }
             }
             if !self.compact_mode {
@@ -845,32 +849,24 @@ impl eframe::App for VelvetAmpApp {
             .frame(Frame::new().fill(palette.bg_deep).inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
                 if let Some(err) = &snap.last_error {
-                    Frame::new()
-                        .fill(palette.error_bg)
-                        .stroke(Stroke::new(1.0_f32, palette.accent_primary))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("⚠ {err}")).color(Color32::WHITE));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Dismiss").clicked() {
-                                        self.controller.clear_error();
-                                    }
-                                });
+                    banner_frame(palette.error_bg, palette.accent_primary, 10, 6).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("⚠ {err}")).color(Color32::WHITE));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Dismiss").clicked() {
+                                    self.controller.clear_error();
+                                }
                             });
                         });
+                    });
                     ui.add_space(8.0);
                 }
 
                 if let Some(scan) = &self.active_scan {
                     let mut cancel_clicked = false;
-                    Frame::new()
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, palette.accent_primary))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
+                    banner_frame(palette.bg_elevated, palette.accent_primary, 12, 8).show(
+                        ui,
+                        |ui| {
                             ui.horizontal(|ui| {
                                 let header = if scan.discovering {
                                     format!(
@@ -917,7 +913,8 @@ impl eframe::App for VelvetAmpApp {
                                 ProgressBar::new(frac).show_percentage()
                             };
                             ui.add(bar.desired_height(10.0).fill(palette.accent_primary));
-                        });
+                        },
+                    );
                     if cancel_clicked {
                         scan.cancel.store(true, Ordering::Relaxed);
                     }
@@ -925,12 +922,9 @@ impl eframe::App for VelvetAmpApp {
                 }
 
                 if let Some(msg) = self.status_toast.clone() {
-                    Frame::new()
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, palette.accent_secondary))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
+                    banner_frame(palette.bg_elevated, palette.accent_secondary, 10, 5).show(
+                        ui,
+                        |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(msg).color(palette.text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -939,7 +933,8 @@ impl eframe::App for VelvetAmpApp {
                                     }
                                 });
                             });
-                        });
+                        },
+                    );
                     ui.add_space(8.0);
                 }
 
@@ -956,16 +951,8 @@ impl eframe::App for VelvetAmpApp {
                     ui.horizontal(|ui| {
                         let pl_label = format!("📋 Playlist ({})", self.controller.playlist().len());
                         let lib_label = format!("📚 Library ({})", self.library.len());
-                        let pl_fill = if self.active_tab == MainTab::Playlist {
-                            palette.accent_primary
-                        } else {
-                            palette.bg_elevated
-                        };
-                        let lib_fill = if self.active_tab == MainTab::Library {
-                            palette.accent_primary
-                        } else {
-                            palette.bg_elevated
-                        };
+                        let pl_fill = toggle_fill(self.active_tab == MainTab::Playlist, palette);
+                        let lib_fill = toggle_fill(self.active_tab == MainTab::Library, palette);
 
                         if ui
                             .add(

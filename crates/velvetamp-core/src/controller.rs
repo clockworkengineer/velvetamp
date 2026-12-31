@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::backend::AudioBackend;
 use crate::dsp::DspSettings;
 use crate::error::CoreResult;
-use crate::playlist::{Playlist, PlaylistSortKey};
+use crate::playlist::{Playlist, PlaylistSortKey, remap_moved_index};
 use crate::state::{AbLoop, AudioLevels, PlaybackState, PlayerCommand, PlayerSnapshot, SleepTimer};
 use crate::track::{Track, is_supported_audio_path};
 
@@ -127,15 +127,7 @@ impl<B: AudioBackend> PlayerController<B> {
     pub fn move_track(&mut self, from: usize, to: usize) -> CoreResult<()> {
         self.playlist.move_track(from, to)?;
         if let Some(loaded) = self.loaded_index {
-            self.loaded_index = Some(if loaded == from {
-                to
-            } else if from < loaded && loaded <= to {
-                loaded - 1
-            } else if to <= loaded && loaded < from {
-                loaded + 1
-            } else {
-                loaded
-            });
+            self.loaded_index = Some(remap_moved_index(loaded, from, to));
         }
         Ok(())
     }
@@ -463,20 +455,38 @@ impl<B: AudioBackend> PlayerController<B> {
 /// Recursively collects supported audio files from a directory, sorted lexicographically.
 pub fn scan_audio_directory(dir: &Path) -> CoreResult<Vec<PathBuf>> {
     let mut results = Vec::new();
-    collect_audio_files_recursive(dir, &mut results)?;
+    let _ = fs::read_dir(dir)?;
+    walk_audio_directory(dir, &mut results, &|| false, &mut |_, _| {});
     results.sort();
     Ok(results)
 }
 
-fn collect_audio_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> CoreResult<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+/// Shared recursive directory walker for supported audio files with cancellation and progress hooks.
+pub fn walk_audio_directory(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    should_stop: &dyn Fn() -> bool,
+    on_progress: &mut impl FnMut(&Path, usize),
+) {
+    if should_stop() {
+        return;
+    }
+    on_progress(dir, out.len());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if should_stop() {
+            return;
+        }
         let path = entry.path();
         if path.is_dir() {
-            collect_audio_files_recursive(&path, out)?;
+            walk_audio_directory(&path, out, should_stop, on_progress);
         } else if path.is_file() && is_supported_audio_path(&path) {
             out.push(path);
+            if out.len().is_multiple_of(16) {
+                on_progress(dir, out.len());
+            }
         }
     }
-    Ok(())
 }

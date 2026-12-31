@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -7,7 +7,7 @@ use std::sync::{
 use std::thread;
 
 use velvetamp_audio::read_track_from_path;
-use velvetamp_core::{MusicLibrary, Track, is_supported_audio_path};
+use velvetamp_core::{MusicLibrary, Track, walk_audio_directory};
 
 /// Progress events emitted by the background folder scanner thread.
 pub enum ScanEvent {
@@ -57,7 +57,22 @@ pub fn spawn_folder_scan(
             if cancel_worker.load(Ordering::Relaxed) {
                 break;
             }
-            discover_audio_files_with_progress(folder, &mut discovered, &tx, &cancel_worker);
+            walk_audio_directory(
+                folder,
+                &mut discovered,
+                &|| cancel_worker.load(Ordering::Relaxed),
+                &mut |dir, files_found| {
+                    let dir_name = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+                    let _ = tx.send(ScanEvent::Discovering {
+                        files_found,
+                        current_dir: dir_name,
+                    });
+                },
+            );
         }
         discovered.sort();
 
@@ -100,47 +115,6 @@ pub fn spawn_folder_scan(
         completed: 0,
         total: 0,
         status_detail: "Discovering audio files...".to_string(),
-    }
-}
-
-fn discover_audio_files_with_progress(
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    tx: &Sender<ScanEvent>,
-    cancel: &AtomicBool,
-) {
-    if cancel.load(Ordering::Relaxed) {
-        return;
-    }
-    let dir_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
-    let _ = tx.send(ScanEvent::Discovering {
-        files_found: out.len(),
-        current_dir: dir_name,
-    });
-
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            discover_audio_files_with_progress(&path, out, tx, cancel);
-        } else if path.is_file() && is_supported_audio_path(&path) {
-            out.push(path);
-            if out.len().is_multiple_of(16) {
-                let _ = tx.send(ScanEvent::Discovering {
-                    files_found: out.len(),
-                    current_dir: dir.to_string_lossy().into_owned(),
-                });
-            }
-        }
     }
 }
 

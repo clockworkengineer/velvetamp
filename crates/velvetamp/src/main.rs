@@ -5,7 +5,7 @@ use std::env;
 use eframe::egui;
 use velvetamp_app::app::{
     DEFAULT_FULL_WINDOW_SIZE, MIN_FULL_WINDOW_SIZE, VelvetAmpApp, collect_cli_paths,
-    mini_window_size,
+    is_valid_window_pos, mini_window_size,
 };
 use velvetamp_core::SessionState;
 
@@ -20,13 +20,10 @@ fn main() -> eframe::Result<()> {
         .with_title("VelvetAmp")
         .with_drag_and_drop(true);
 
-    if let Some([x, y]) = session.window_pos
-        && x.is_finite()
-        && y.is_finite()
-        && x > -4000.0
-        && y > -4000.0
+    if let Some(pos) = session.window_pos
+        && is_valid_window_pos(pos)
     {
-        viewport = viewport.with_position([x, y]);
+        viewport = viewport.with_position(pos);
     }
 
     if session.compact_mode {
