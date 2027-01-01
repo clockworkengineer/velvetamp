@@ -1,11 +1,14 @@
+pub mod buffer;
 pub mod dsp;
 pub mod engine;
 pub mod metadata;
 pub mod meter;
 
+pub use buffer::BufferedSource;
 pub use dsp::{DspSource, SharedDspState};
 pub use engine::RodioBackend;
 pub use metadata::{CoverArt, LoftyMetadataReader, extract_cover_art, read_track_from_path};
+pub use meter::{MeterAnalyzer, MeteringSource, RawMeterTap};
 
 #[cfg(test)]
 mod tests {
@@ -14,12 +17,13 @@ mod tests {
     use std::time::Duration;
 
     use rodio::Source;
-    use velvetamp_core::{AudioLevels, DspSettings};
+    use velvetamp_core::DspSettings;
 
+    use crate::buffer::BufferedSource;
     use crate::dsp::{DspSource, SharedDspState};
-    use crate::meter::MeteringSource;
+    use crate::meter::{MeterAnalyzer, MeteringSource, RawMeterTap};
 
-    /// Simple stereo sine-wave `rodio::Source` for deterministic DSP/FFT unit tests.
+    /// Simple stereo sine-wave `rodio::Source` for deterministic DSP/FFT/buffer unit tests.
     struct SineSource {
         freq: f32,
         sample_rate: u32,
@@ -72,15 +76,21 @@ mod tests {
         fn total_duration(&self) -> Option<Duration> {
             None
         }
+        fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+            self.frame = ((pos.as_secs_f64() * self.sample_rate as f64) as usize)
+                .min(self.total_frames);
+            self.ch = 0;
+            Ok(())
+        }
     }
 
     #[test]
     fn dsp_eq_boost_and_stereo_balance_affect_signal() {
-        // 1 kHz sine wave -> boosting 1 kHz (band 5) should increase RMS significantly.
         let flat_state = Arc::new(Mutex::new(SharedDspState::default()));
-        let flat_samples: Vec<f32> = DspSource::new(SineSource::new(1000.0, 44_100, 1024), flat_state)
-            .collect();
-        let flat_rms = (flat_samples.iter().map(|s| s * s).sum::<f32>() / flat_samples.len() as f32).sqrt();
+        let flat_samples: Vec<f32> =
+            DspSource::new(SineSource::new(1000.0, 44_100, 1024), flat_state).collect();
+        let flat_rms =
+            (flat_samples.iter().map(|s| s * s).sum::<f32>() / flat_samples.len() as f32).sqrt();
 
         let mut boosted_settings = DspSettings::default();
         boosted_settings.eq.set_band(5, 9.0); // 1 kHz +9 dB
@@ -88,16 +98,16 @@ mod tests {
             settings: boosted_settings,
             version: 1,
         }));
-        let boost_samples: Vec<f32> = DspSource::new(SineSource::new(1000.0, 44_100, 1024), boost_state)
-            .collect();
-        let boost_rms = (boost_samples.iter().map(|s| s * s).sum::<f32>() / boost_samples.len() as f32).sqrt();
+        let boost_samples: Vec<f32> =
+            DspSource::new(SineSource::new(1000.0, 44_100, 1024), boost_state).collect();
+        let boost_rms =
+            (boost_samples.iter().map(|s| s * s).sum::<f32>() / boost_samples.len() as f32).sqrt();
 
         assert!(
             boost_rms > flat_rms * 1.8,
             "expected 1kHz EQ boost to raise RMS (flat={flat_rms}, boost={boost_rms})"
         );
 
-        // Full left balance (-1.0) should silence the right channel (odd indices).
         let left_only = DspSettings {
             balance: -1.0,
             ..Default::default()
@@ -106,8 +116,8 @@ mod tests {
             settings: left_only,
             version: 1,
         }));
-        let bal_samples: Vec<f32> = DspSource::new(SineSource::new(440.0, 44_100, 256), bal_state)
-            .collect();
+        let bal_samples: Vec<f32> =
+            DspSource::new(SineSource::new(440.0, 44_100, 256), bal_state).collect();
         let right_max = bal_samples
             .iter()
             .skip(1)
@@ -119,18 +129,41 @@ mod tests {
 
     #[test]
     fn fft_metering_detects_frequency_energy_and_waveform() {
-        let levels = Arc::new(Mutex::new(AudioLevels::default()));
-        let metered = MeteringSource::new(SineSource::new(1000.0, 44_100, 1024), Arc::clone(&levels));
+        let tap = Arc::new(Mutex::new(RawMeterTap::default()));
+        let metered = MeteringSource::new(SineSource::new(1000.0, 44_100, 1024), Arc::clone(&tap));
         let count = metered.count();
         assert_eq!(count, 2048);
 
-        let snap = *levels.lock().unwrap();
+        let mut analyzer = MeterAnalyzer::new();
+        let snap = analyzer.analyze(&tap);
         assert!(snap.left > 0.1);
         assert!(snap.right > 0.1);
-        // 1 kHz falls in mid bands (around indices 7..10); should be clearly active.
         let peak_band = snap.bands.iter().copied().fold(0.0_f32, f32::max);
         assert!(peak_band > 0.3, "expected strong FFT peak, got {peak_band}");
         let wave_max = snap.waveform.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(wave_max > 0.1, "expected non-zero oscilloscope waveform");
+    }
+
+    #[test]
+    fn buffered_source_preserves_samples_and_supports_seek() {
+        let expected: Vec<f32> = SineSource::new(440.0, 44_100, 2048).collect();
+        let buffered = BufferedSource::new(SineSource::new(440.0, 44_100, 2048), 1.0);
+        let actual: Vec<f32> = buffered.collect();
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // Verify try_seek flushes ring buffer and repositions cleanly
+        let mut seekable = BufferedSource::new(SineSource::new(440.0, 44_100, 44_100), 1.0);
+        seekable.try_seek(Duration::from_millis(500)).unwrap();
+        // Allow background producer thread to finish decoding the remaining 0.5s into the ring buffer
+        std::thread::sleep(Duration::from_millis(40));
+        let remaining = seekable.count();
+        // Exactly 0.5s remaining at 44100 Hz stereo = 44100 samples
+        assert_eq!(
+            remaining, 44_100,
+            "expected 44100 remaining samples after 500ms seek, got {remaining}"
+        );
     }
 }

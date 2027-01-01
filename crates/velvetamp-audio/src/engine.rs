@@ -9,11 +9,18 @@ use velvetamp_core::{
     AudioDspControl, AudioLevels, AudioMetering, AudioTransport, CoreError, CoreResult, DspSettings,
 };
 
+use crate::buffer::BufferedSource;
 use crate::dsp::{DspSource, SharedDspState};
-use crate::meter::MeteringSource;
+use crate::meter::{MeterAnalyzer, MeteringSource, RawMeterTap};
 
-/// Real audio playback backend powered by `rodio` + `symphonia`, with live 10-band biquad EQ,
-/// stereo balance, playback speed control, and real FFT spectrum + oscilloscope metering.
+/// 256 KB sequential file read buffer to minimize disk syscalls under heavy I/O load.
+const FILE_READ_BUFFER_BYTES: usize = 256 * 1024;
+/// 2.0 seconds of pre-decoded lock-free PCM lookahead to ride through heavy CPU/disk spikes.
+const PCM_BUFFER_SECS: f32 = 2.0;
+
+/// Real audio playback backend powered by `rodio` + `symphonia`, with a decoupled background
+/// pre-decoder ring buffer, live 10-band biquad EQ, stereo balance, playback speed control,
+/// and UI-offloaded FFT spectrum + oscilloscope metering.
 pub struct RodioBackend {
     _stream: Option<OutputStream>,
     stream_handle: Option<OutputStreamHandle>,
@@ -21,7 +28,8 @@ pub struct RodioBackend {
     volume: f32,
     dsp: Arc<Mutex<SharedDspState>>,
     has_loaded: bool,
-    levels: Arc<Mutex<AudioLevels>>,
+    meter_tap: Arc<Mutex<RawMeterTap>>,
+    analyzer: Mutex<MeterAnalyzer>,
 }
 
 impl RodioBackend {
@@ -41,7 +49,8 @@ impl RodioBackend {
             volume: 0.85,
             dsp: Arc::new(Mutex::new(SharedDspState::default())),
             has_loaded: false,
-            levels: Arc::new(Mutex::new(AudioLevels::default())),
+            meter_tap: Arc::new(Mutex::new(RawMeterTap::default())),
+            analyzer: Mutex::new(MeterAnalyzer::new()),
         }
     }
 
@@ -58,8 +67,11 @@ impl RodioBackend {
     }
 
     fn reset_levels(&self) {
-        if let Ok(mut guard) = self.levels.lock() {
-            *guard = AudioLevels::default();
+        if let Ok(mut guard) = self.meter_tap.lock() {
+            *guard = RawMeterTap::default();
+        }
+        if let Ok(mut analyzer) = self.analyzer.lock() {
+            analyzer.reset();
         }
     }
 }
@@ -73,8 +85,10 @@ impl Default for RodioBackend {
 impl AudioTransport for RodioBackend {
     fn load(&mut self, path: &Path) -> CoreResult<Option<Duration>> {
         let file = File::open(path)?;
-        let decoder = Decoder::new(BufReader::new(file))
-            .map_err(|e| CoreError::AudioBackend(format!("failed to decode {}: {e}", path.display())))?;
+        let reader = BufReader::with_capacity(FILE_READ_BUFFER_BYTES, file);
+        let decoder = Decoder::new(reader).map_err(|e| {
+            CoreError::AudioBackend(format!("failed to decode {}: {e}", path.display()))
+        })?;
         let duration = decoder.total_duration();
 
         // Stop any existing sink cleanly before creating the new one.
@@ -97,8 +111,12 @@ impl AudioTransport for RodioBackend {
         sink.set_speed(speed);
         sink.pause();
 
-        let dsp_source = DspSource::new(decoder.convert_samples::<f32>(), Arc::clone(&self.dsp));
-        let metered = MeteringSource::new(dsp_source, Arc::clone(&self.levels));
+        // Pipeline:
+        // [Background thread: File(256KB) -> Symphonia Decoder -> Lock-Free 2s PCM Ring Buffer]
+        // [Real-time audio callback: Ring Pop -> DspSource (instant EQ/balance) -> Lightweight Raw Tap]
+        let buffered = BufferedSource::new(decoder.convert_samples::<f32>(), PCM_BUFFER_SECS);
+        let dsp_source = DspSource::new(buffered, Arc::clone(&self.dsp));
+        let metered = MeteringSource::new(dsp_source, Arc::clone(&self.meter_tap));
         sink.append(metered);
 
         self.sink = Some(sink);
@@ -171,6 +189,9 @@ impl AudioDspControl for RodioBackend {
 
 impl AudioMetering for RodioBackend {
     fn levels(&self) -> AudioLevels {
-        self.levels.lock().map(|g| *g).unwrap_or_default()
+        self.analyzer
+            .lock()
+            .map(|mut a| a.analyze(&self.meter_tap))
+            .unwrap_or_default()
     }
 }
