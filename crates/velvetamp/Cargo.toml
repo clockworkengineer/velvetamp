@@ -3,6 +3,11 @@ name = "velvetamp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "VelvetAmp — sleek native Rust MPEG and audio file player"
 
 [features]

@@ -3,6 +3,11 @@ name = "velvetamp-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Core domain models, playlist engine, and player controller for VelvetAmp"
 
 [dependencies]
