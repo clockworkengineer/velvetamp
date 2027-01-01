@@ -1,3 +1,6 @@
+//! Real-time audio decoding, lock-free ring-buffer pre-decoding, 10-band biquad EQ DSP,
+//! UI-offloaded FFT metering, and tag/cover-art extraction for VelvetAmp.
+
 pub mod buffer;
 pub mod dsp;
 pub mod engine;

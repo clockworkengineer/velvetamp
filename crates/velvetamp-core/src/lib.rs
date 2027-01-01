@@ -1,3 +1,9 @@
+//! Core domain models, segregated audio traits, playlist/library engines,
+//! atomic JSON persistence, and playback controller for VelvetAmp.
+//!
+//! This crate intentionally has zero GUI or OS audio-device dependencies so
+//! all business logic remains fast, portable, and unit-testable with mocks.
+
 pub mod backend;
 pub mod controller;
 pub mod dsp;

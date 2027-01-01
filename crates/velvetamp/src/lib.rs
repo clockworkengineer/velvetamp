@@ -1,3 +1,6 @@
+//! VelvetAmp native GUI application library (`eframe` / `egui`), shared by
+//! the desktop binary (`main.rs`) and the Android `cdylib` (`android_main`).
+
 pub mod app;
 pub mod scanner;
 pub mod theme;
