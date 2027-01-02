@@ -34,9 +34,12 @@ pub trait AudioTransport {
     fn is_finished(&self) -> bool;
 }
 
-/// Segregated DSP control contract (10-band EQ, preamp, balance, playback speed).
+/// Segregated DSP control contract (10-band EQ, preamp, balance, playback speed, ReplayGain).
 pub trait AudioDspControl {
     fn set_dsp(&mut self, _settings: DspSettings) {}
+
+    /// Updates the active track's ReplayGain tags (`track_db`, `album_db`) in decibels.
+    fn set_track_replaygain(&mut self, _track_db: Option<f32>, _album_db: Option<f32>) {}
 }
 
 /// Segregated real-time audio metering contract for UI visualizers.

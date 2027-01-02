@@ -27,6 +27,9 @@ pub enum LibraryNavLevel {
         parent: Option<(LibraryView, String)>,
         album: String,
     },
+    SavedPlaylistTracks {
+        name: String,
+    },
 }
 
 /// Cached screen items computed only when library version, view, nav, or search query changes.
@@ -36,6 +39,7 @@ pub enum CachedLibraryScreen {
         parent: Option<(LibraryView, String)>,
         albums: Vec<LibraryGroup>,
     },
+    SavedPlaylists(Vec<LibraryGroup>),
     TrackIndices(Vec<usize>),
 }
 
@@ -89,17 +93,19 @@ impl LibraryScreenCache {
                     parent: None,
                     albums: library.groups(LibraryView::ByAlbum, query),
                 },
+                LibraryView::Playlists => {
+                    CachedLibraryScreen::SavedPlaylists(library.saved_playlist_groups(query))
+                }
                 LibraryView::AllTracks
                 | LibraryView::Favorites
                 | LibraryView::MostPlayed
-                | LibraryView::RecentlyAdded => {
+                | LibraryView::RecentlyPlayed
+                | LibraryView::RecentlyAdded
+                | LibraryView::NeverPlayed => {
                     CachedLibraryScreen::TrackIndices(library.query_track_indices(view, None, query))
                 }
             },
-            LibraryNavLevel::GroupAlbums {
-                view: gv,
-                group,
-            } => CachedLibraryScreen::Albums {
+            LibraryNavLevel::GroupAlbums { view: gv, group } => CachedLibraryScreen::Albums {
                 parent: Some((*gv, group.clone())),
                 albums: library.albums_in_group(*gv, group, query),
             },
@@ -109,6 +115,9 @@ impl LibraryScreenCache {
                     library.track_indices_for_album(parent_ref, album, query),
                 )
             }
+            LibraryNavLevel::SavedPlaylistTracks { name } => CachedLibraryScreen::TrackIndices(
+                library.saved_playlist_track_indices(name, query),
+            ),
         };
 
         self.visible_keys = match &self.screen {
@@ -117,6 +126,9 @@ impl LibraryScreenCache {
             }
             CachedLibraryScreen::Albums { albums, .. } => {
                 albums.iter().map(|g| g.key.clone()).collect()
+            }
+            CachedLibraryScreen::SavedPlaylists(playlists) => {
+                playlists.iter().map(|g| g.key.clone()).collect()
             }
             CachedLibraryScreen::TrackIndices(indices) => indices
                 .iter()
@@ -157,6 +169,19 @@ impl LibraryScreenCache {
                                 .into_iter()
                                 .map(LibraryTrack::to_track),
                         );
+                    }
+                }
+                out
+            }
+            CachedLibraryScreen::SavedPlaylists(playlists) => {
+                let mut out = Vec::new();
+                for pl in playlists {
+                    if keys.is_none_or(|set| set.contains(&pl.key)) {
+                        for idx in library.saved_playlist_track_indices(&pl.key, &self.query) {
+                            if let Some(t) = library.tracks.get(idx) {
+                                out.push(t.to_track());
+                            }
+                        }
                     }
                 }
                 out
@@ -320,6 +345,39 @@ impl VelvetAmpApp {
 
         ui.add_space(8.0);
 
+        if self.library_ui.view == LibraryView::Playlists
+            && self.library_ui.nav == LibraryNavLevel::Root
+        {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.new_playlist_name)
+                        .hint_text("New playlist name...")
+                        .desired_width(180.0),
+                );
+                let can_save = !self.new_playlist_name.trim().is_empty()
+                    && !self.controller.playlist().is_empty();
+                if ui
+                    .add_enabled(can_save, Button::new("💾 Save Current Queue"))
+                    .on_hover_text("Save current Playlist tracks as a named Library playlist")
+                    .clicked()
+                {
+                    let name = self.new_playlist_name.trim().to_string();
+                    let paths: Vec<PathBuf> = self
+                        .controller
+                        .playlist()
+                        .tracks()
+                        .iter()
+                        .map(|t| t.path.clone())
+                        .collect();
+                    self.library_ui.library.save_named_playlist(&name, paths);
+                    self.save_library_async();
+                    self.new_playlist_name.clear();
+                    self.status_toast = Some(format!("Saved playlist \"{name}\"."));
+                }
+            });
+            ui.add_space(6.0);
+        }
+
         card_frame(p, 10).show(ui, |ui| {
             if self.library_ui.library.is_empty() {
                 ui.centered_and_justified(|ui| {
@@ -349,6 +407,7 @@ impl VelvetAmpApp {
             let mut play_batch: Option<Vec<Track>> = None;
             let mut add_batch: Option<(Vec<Track>, bool)> = None;
             let mut toggle_fav_path: Option<(PathBuf, bool)> = None;
+            let mut delete_saved_playlist: Option<String> = None;
 
             let visible_len = lib_state.cache.visible_keys.len();
             let selected_count = lib_state
@@ -434,6 +493,14 @@ impl VelvetAmpApp {
                             }
                             ui.label(
                                 RichText::new(album)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(p.accent_secondary),
+                            );
+                        }
+                        LibraryNavLevel::SavedPlaylistTracks { name } => {
+                            ui.label(
+                                RichText::new(name)
                                     .strong()
                                     .size(13.5)
                                     .color(p.accent_secondary),
@@ -615,6 +682,114 @@ impl VelvetAmpApp {
                             &mut add_batch,
                         );
                     }
+                    CachedLibraryScreen::SavedPlaylists(playlists) => {
+                        let row_height = 48.0;
+                        ScrollArea::vertical()
+                            .id_salt("velvetamp_lib_saved_playlists")
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_height, playlists.len(), |ui, row_range| {
+                                for i in row_range {
+                                    let pl = &playlists[i];
+                                    let is_checked = lib_state.selected_keys.contains(&pl.key);
+                                    let mut open_clicked = false;
+                                    list_row_frame(is_checked, i, 10, 6, p).show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let mut checked = is_checked;
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    lib_state.selected_keys.insert(pl.key.clone());
+                                                } else {
+                                                    lib_state.selected_keys.remove(&pl.key);
+                                                }
+                                            }
+                                            let label_resp = ui
+                                                .vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("🎶  {}", pl.key))
+                                                            .strong()
+                                                            .size(13.5)
+                                                            .color(p.text_primary),
+                                                    );
+                                                    let summary = format_track_summary(
+                                                        pl.track_count,
+                                                        pl.total_duration,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(summary)
+                                                            .size(11.0)
+                                                            .color(p.text_muted),
+                                                    );
+                                                })
+                                                .response
+                                                .interact(Sense::click());
+                                            if label_resp.clicked() {
+                                                open_clicked = true;
+                                            }
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("✕")
+                                                        .on_hover_text("Delete saved playlist")
+                                                        .clicked()
+                                                    {
+                                                        delete_saved_playlist =
+                                                            Some(pl.key.clone());
+                                                    }
+                                                    if ui.small_button("Tracks ›").clicked() {
+                                                        open_clicked = true;
+                                                    }
+                                                    if ui
+                                                        .small_button("+")
+                                                        .on_hover_text("Add to Playlist")
+                                                        .clicked()
+                                                    {
+                                                        let batch: Vec<Track> = lib_state
+                                                            .library
+                                                            .saved_playlist_track_indices(
+                                                                &pl.key,
+                                                                &lib_state.search_query,
+                                                            )
+                                                            .into_iter()
+                                                            .filter_map(|idx| {
+                                                                lib_state.library.tracks.get(idx)
+                                                            })
+                                                            .map(LibraryTrack::to_track)
+                                                            .collect();
+                                                        add_batch = Some((batch, false));
+                                                    }
+                                                    if ui
+                                                        .small_button("▶")
+                                                        .on_hover_text("Play saved playlist")
+                                                        .clicked()
+                                                    {
+                                                        let batch: Vec<Track> = lib_state
+                                                            .library
+                                                            .saved_playlist_track_indices(
+                                                                &pl.key,
+                                                                &lib_state.search_query,
+                                                            )
+                                                            .into_iter()
+                                                            .filter_map(|idx| {
+                                                                lib_state.library.tracks.get(idx)
+                                                            })
+                                                            .map(LibraryTrack::to_track)
+                                                            .collect();
+                                                        play_batch = Some(batch);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                    if open_clicked {
+                                        nav_to = Some(LibraryNavLevel::SavedPlaylistTracks {
+                                            name: pl.key.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                    }
                     CachedLibraryScreen::TrackIndices(indices) => {
                         render_virtualized_tracks(
                             ui,
@@ -654,6 +829,12 @@ impl VelvetAmpApp {
             }
             if let Some((path, fav)) = toggle_fav_path {
                 self.sync_favorite_by_path(&path, fav);
+            }
+            if let Some(name) = delete_saved_playlist
+                && self.library_ui.library.delete_named_playlist(&name)
+            {
+                self.save_library_async();
+                self.status_toast = Some(format!("Deleted saved playlist \"{name}\"."));
             }
         });
     }

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::dsp::{DspSettings, EqPreset};
+use crate::dsp::{DspSettings, EqPreset, ReplayGainMode};
 use crate::playlist::RepeatMode;
 
 /// Playback transport state.
@@ -130,6 +130,9 @@ pub enum PlayerCommand {
     SetEqPreamp(f32),
     SetBalance(f32),
     SetSpeed(f32),
+    SetReplayGain(ReplayGainMode),
+    SetCrossfadeSecs(f32),
+    SetGapless(bool),
     CycleAbLoop,
     ClearAbLoop,
     SetSleepTimer(Option<Duration>),

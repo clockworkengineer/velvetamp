@@ -1,5 +1,10 @@
 # VelvetAmp
 
+[![Crates.io](https://img.shields.io/crates/v/velvetamp.svg)](https://crates.io/crates/velvetamp)
+[![CI](https://github.com/clockworkengineer/velvetamp/actions/workflows/ci.yml/badge.svg)](https://github.com/clockworkengineer/velvetamp/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](https://github.com/clockworkengineer/velvetamp)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/roberttizz1)
+
 A sleek, native Rust MPEG & audio file player with stutter-free buffered playback, real-time 10-band DSP, 512-point FFT visualization, album artwork, a persistent Windows Media Player–style Music Library, and cross-platform installers.
 
 ## Features
@@ -80,3 +85,9 @@ All built installers are placed in `dist/`. See [docs/PACKAGING.md](docs/PACKAGI
 - [Packaging & Releases](docs/PACKAGING.md) — Building installers for Windows, macOS, Linux, and Android
 - [Contributing](CONTRIBUTING.md) — Dev setup, coding standards, and extension recipes
 - [Changelog](CHANGELOG.md) — Release history and optimization milestones
+
+## Support VelvetAmp
+
+If you enjoy VelvetAmp, you can support development here:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-roberttizz1-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/roberttizz1)

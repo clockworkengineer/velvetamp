@@ -283,6 +283,21 @@ impl<B: AudioBackend> PlayerController<B> {
                 self.backend.set_dsp(self.dsp);
                 Ok(())
             }
+            PlayerCommand::SetReplayGain(mode) => {
+                self.dsp.replaygain = mode;
+                self.backend.set_dsp(self.dsp);
+                Ok(())
+            }
+            PlayerCommand::SetCrossfadeSecs(secs) => {
+                self.dsp.crossfade_secs = secs.clamp(0.0, 10.0);
+                self.backend.set_dsp(self.dsp);
+                Ok(())
+            }
+            PlayerCommand::SetGapless(enabled) => {
+                self.dsp.gapless = enabled;
+                self.backend.set_dsp(self.dsp);
+                Ok(())
+            }
             PlayerCommand::CycleAbLoop => {
                 if self.loaded_index.is_some() {
                     let pos = self.backend.position();
@@ -335,6 +350,27 @@ impl<B: AudioBackend> PlayerController<B> {
             return;
         }
 
+        // Trigger early crossfade transition when crossfade_secs > 0 and track is nearing its end.
+        if self.dsp.crossfade_secs > 0.1
+            && !self.ab_loop.is_active()
+            && let Some(dur) = self
+                .playlist
+                .current_track()
+                .and_then(|t| t.metadata.duration)
+        {
+            let fade = Duration::from_secs_f32(self.dsp.crossfade_secs);
+            if dur > fade + Duration::from_secs(2)
+                && self.backend.position() >= dur.saturating_sub(fade)
+                && let Some(next_idx) = self.playlist.advance_next(false)
+            {
+                if let Err(err) = self.load_and_play(next_idx) {
+                    self.last_error = Some(err.to_string());
+                    self.state = PlaybackState::Stopped;
+                }
+                return;
+            }
+        }
+
         if self.backend.is_finished() {
             if let Some(next_idx) = self.playlist.advance_next(false) {
                 if let Err(err) = self.load_and_play(next_idx) {
@@ -378,7 +414,14 @@ impl<B: AudioBackend> PlayerController<B> {
     }
 
     fn load_and_play(&mut self, index: usize) -> CoreResult<()> {
-        let path = self.playlist.select(index)?.path.clone();
+        let (path, rg_track, rg_album) = {
+            let track = self.playlist.select(index)?;
+            (
+                track.path.clone(),
+                track.metadata.replaygain_track_db,
+                track.metadata.replaygain_album_db,
+            )
+        };
         let decoded_duration = self.backend.load(&path)?;
         if let Some(dur) = decoded_duration
             && let Some(track) = self.playlist.get_mut(index)
@@ -388,6 +431,7 @@ impl<B: AudioBackend> PlayerController<B> {
         }
         self.ab_loop.clear();
         self.apply_effective_volume();
+        self.backend.set_track_replaygain(rg_track, rg_album);
         self.backend.set_dsp(self.dsp);
         self.backend.play()?;
         self.loaded_index = Some(index);

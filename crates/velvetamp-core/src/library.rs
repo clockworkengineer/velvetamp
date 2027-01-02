@@ -17,9 +17,12 @@ pub enum LibraryView {
     ByAlbum,
     ByGenre,
     ByYear,
+    Playlists,
     Favorites,
     MostPlayed,
+    RecentlyPlayed,
     RecentlyAdded,
+    NeverPlayed,
 }
 
 impl LibraryView {
@@ -29,9 +32,12 @@ impl LibraryView {
         Self::ByAlbum,
         Self::ByGenre,
         Self::ByYear,
+        Self::Playlists,
         Self::Favorites,
         Self::MostPlayed,
+        Self::RecentlyPlayed,
         Self::RecentlyAdded,
+        Self::NeverPlayed,
     ];
 
     pub fn label(self) -> &'static str {
@@ -41,9 +47,12 @@ impl LibraryView {
             Self::ByAlbum => "Albums",
             Self::ByGenre => "Genres",
             Self::ByYear => "Years",
+            Self::Playlists => "Playlists",
             Self::Favorites => "Favorites",
-            Self::MostPlayed => "Most Played",
-            Self::RecentlyAdded => "Recent",
+            Self::MostPlayed => "Top Played",
+            Self::RecentlyPlayed => "Recent Plays",
+            Self::RecentlyAdded => "Recent Adds",
+            Self::NeverPlayed => "Unplayed",
         }
     }
 
@@ -53,6 +62,13 @@ impl LibraryView {
             Self::ByArtist | Self::ByAlbum | Self::ByGenre | Self::ByYear
         )
     }
+}
+
+/// A named custom playlist saved inside the persistent `MusicLibrary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPlaylist {
+    pub name: String,
+    pub track_paths: Vec<PathBuf>,
 }
 
 /// Summary row for a grouped library category (Artist, Album, Genre, or Year).
@@ -66,7 +82,7 @@ pub struct LibraryGroup {
 
 /// Persistent metadata record stored in `library.json` so startup is instant
 /// without re-reading tags from disk on every launch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LibraryTrack {
     pub path: PathBuf,
     #[serde(flatten)]
@@ -146,6 +162,8 @@ impl LibraryTrack {
 pub struct MusicLibrary {
     pub watched_folders: Vec<PathBuf>,
     pub tracks: Vec<LibraryTrack>,
+    #[serde(default)]
+    pub saved_playlists: Vec<SavedPlaylist>,
     #[serde(skip)]
     path_index: HashMap<PathBuf, usize>,
     #[serde(skip)]
@@ -154,11 +172,11 @@ pub struct MusicLibrary {
 
 impl PartialEq for MusicLibrary {
     fn eq(&self, other: &Self) -> bool {
-        self.watched_folders == other.watched_folders && self.tracks == other.tracks
+        self.watched_folders == other.watched_folders
+            && self.tracks == other.tracks
+            && self.saved_playlists == other.saved_playlists
     }
 }
-
-impl Eq for MusicLibrary {}
 
 impl MusicLibrary {
     pub fn new() -> Self {
@@ -334,6 +352,111 @@ impl MusicLibrary {
 
     pub fn is_favorite(&self, path: &Path) -> bool {
         self.get_by_path(path).is_some_and(|t| t.favorite)
+    }
+
+    /// Creates or overwrites a named saved playlist in the library.
+    pub fn save_named_playlist(&mut self, name: impl Into<String>, paths: Vec<PathBuf>) {
+        let name = name.into().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .saved_playlists
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            existing.track_paths = paths;
+        } else {
+            self.saved_playlists.push(SavedPlaylist {
+                name,
+                track_paths: paths,
+            });
+        }
+        self.bump_version();
+    }
+
+    /// Appends track paths to an existing named playlist (creating it if needed).
+    pub fn add_to_named_playlist(&mut self, name: &str, paths: impl IntoIterator<Item = PathBuf>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(pl) = self
+            .saved_playlists
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+        {
+            pl.track_paths.extend(paths);
+        } else {
+            self.saved_playlists.push(SavedPlaylist {
+                name: trimmed.to_string(),
+                track_paths: paths.into_iter().collect(),
+            });
+        }
+        self.bump_version();
+    }
+
+    /// Deletes a named saved playlist by name.
+    pub fn delete_named_playlist(&mut self, name: &str) -> bool {
+        let before = self.saved_playlists.len();
+        self.saved_playlists
+            .retain(|p| !p.name.eq_ignore_ascii_case(name));
+        let removed = self.saved_playlists.len() < before;
+        if removed {
+            self.bump_version();
+        }
+        removed
+    }
+
+    /// Resolves a named saved playlist's track paths into library indices.
+    pub fn saved_playlist_track_indices(&self, name: &str, query: &str) -> Vec<usize> {
+        let Some(pl) = self
+            .saved_playlists
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+        else {
+            return Vec::new();
+        };
+        let q_lower = query.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for path in &pl.track_paths {
+            let idx_opt = self.path_index.get(path).copied().or_else(|| {
+                self.tracks.iter().position(|t| &t.path == path)
+            });
+            if let Some(idx) = idx_opt
+                && let Some(track) = self.tracks.get(idx)
+                && track.matches_query_lower(&q_lower)
+            {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    /// Returns saved playlists summarized as `LibraryGroup` rows.
+    pub fn saved_playlist_groups(&self, query: &str) -> Vec<LibraryGroup> {
+        let q_lower = query.trim().to_ascii_lowercase();
+        self.saved_playlists
+            .iter()
+            .filter(|pl| {
+                q_lower.is_empty()
+                    || pl.name.to_ascii_lowercase().contains(&q_lower)
+                    || !self.saved_playlist_track_indices(&pl.name, query).is_empty()
+            })
+            .map(|pl| {
+                let indices = self.saved_playlist_track_indices(&pl.name, "");
+                let total_duration: Duration = indices
+                    .iter()
+                    .filter_map(|&i| self.tracks.get(i).and_then(LibraryTrack::duration))
+                    .sum();
+                LibraryGroup {
+                    key: pl.name.clone(),
+                    subtitle: Some("Saved Playlist".to_string()),
+                    track_count: indices.len(),
+                    total_duration,
+                }
+            })
+            .collect()
     }
 
     /// Returns grouped categories (Artists, Albums, Genres, or Years) matching `query`.
@@ -521,11 +644,15 @@ impl MusicLibrary {
             .filter(|(_, t)| match view {
                 LibraryView::Favorites => t.favorite,
                 LibraryView::MostPlayed => t.play_count > 0,
+                LibraryView::RecentlyPlayed => t.last_played_secs.is_some(),
+                LibraryView::NeverPlayed => t.play_count == 0,
                 LibraryView::ByArtist
                 | LibraryView::ByAlbum
                 | LibraryView::ByGenre
                 | LibraryView::ByYear => group_key.is_none_or(|g| matches_group(t, view, g)),
-                LibraryView::AllTracks | LibraryView::RecentlyAdded => true,
+                LibraryView::AllTracks | LibraryView::RecentlyAdded | LibraryView::Playlists => {
+                    true
+                }
             })
             .map(|(i, _)| i)
             .collect();
@@ -542,11 +669,18 @@ impl MusicLibrary {
                     .play_count
                     .cmp(&a.play_count)
                     .then_with(|| b.last_played_secs.cmp(&a.last_played_secs)),
+                LibraryView::RecentlyPlayed => b
+                    .last_played_secs
+                    .cmp(&a.last_played_secs)
+                    .then_with(|| b.play_count.cmp(&a.play_count)),
                 LibraryView::RecentlyAdded => b
                     .date_added_secs
                     .cmp(&a.date_added_secs)
                     .then_with(|| a.metadata.cmp_title(&a.path, &b.metadata, &b.path)),
-                LibraryView::AllTracks | LibraryView::Favorites => a
+                LibraryView::AllTracks
+                | LibraryView::Favorites
+                | LibraryView::NeverPlayed
+                | LibraryView::Playlists => a
                     .metadata
                     .cmp_artist_album_track_title(&a.path, &b.metadata, &b.path),
             }

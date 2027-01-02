@@ -10,7 +10,10 @@ pub mod meter;
 pub use buffer::BufferedSource;
 pub use dsp::{DspSource, SharedDspState};
 pub use engine::RodioBackend;
-pub use metadata::{CoverArt, LoftyMetadataReader, extract_cover_art, read_track_from_path};
+pub use metadata::{
+    CoverArt, LoftyMetadataReader, extract_cover_art, load_lyrics_for_track, read_track_from_path,
+    write_track_tags,
+};
 pub use meter::{MeterAnalyzer, MeteringSource, RawMeterTap};
 
 #[cfg(test)]
@@ -100,6 +103,7 @@ mod tests {
         let boost_state = Arc::new(Mutex::new(SharedDspState {
             settings: boosted_settings,
             version: 1,
+            ..Default::default()
         }));
         let boost_samples: Vec<f32> =
             DspSource::new(SineSource::new(1000.0, 44_100, 1024), boost_state).collect();
@@ -118,6 +122,7 @@ mod tests {
         let bal_state = Arc::new(Mutex::new(SharedDspState {
             settings: left_only,
             version: 1,
+            ..Default::default()
         }));
         let bal_samples: Vec<f32> =
             DspSource::new(SineSource::new(440.0, 44_100, 256), bal_state).collect();

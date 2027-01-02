@@ -9,6 +9,7 @@ pub mod controller;
 pub mod dsp;
 pub mod error;
 pub mod library;
+pub mod lyrics;
 pub mod m3u;
 pub mod playlist;
 pub mod session;
@@ -22,17 +23,19 @@ pub use backend::{
 pub use controller::PlayerController;
 pub use dsp::{
     DspSettings, EQ_BAND_FREQS, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, EqualizerSettings,
+    ReplayGainMode,
 };
 pub use error::{CoreError, CoreResult};
-pub use library::{LibraryGroup, LibraryTrack, LibraryView, MusicLibrary};
+pub use library::{LibraryGroup, LibraryTrack, LibraryView, MusicLibrary, SavedPlaylist};
+pub use lyrics::{LyricLine, Lyrics, parse_lyrics};
 pub use m3u::{export_m3u_string, is_m3u_path, load_m3u_file, parse_m3u_str, save_m3u_file};
 pub use playlist::{Playlist, PlaylistSortKey, RepeatMode, remap_moved_index};
 pub use session::SessionState;
 pub use state::{AbLoop, AudioLevels, PlaybackState, PlayerCommand, PlayerSnapshot, SleepTimer};
 pub use storage::{JsonFileRepository, Repository, scan_audio_directory, walk_audio_directory};
 pub use track::{
-    AudioFormat, SUPPORTED_EXTENSIONS, Track, TrackId, TrackMetadata, cmp_ascii_ci,
-    format_duration, format_file_size, is_supported_audio_path,
+    AudioFormat, SUPPORTED_EXTENSIONS, Track, TrackId, TrackMetadata, TrackTagEdit, cmp_ascii_ci,
+    format_duration, format_file_size, is_supported_audio_path, parse_replaygain_db,
 };
 
 #[cfg(test)]
@@ -461,9 +464,79 @@ mod tests {
             .unwrap();
         ctrl.execute(PlayerCommand::SetBalance(-0.5)).unwrap();
         ctrl.execute(PlayerCommand::SetSpeed(1.5)).unwrap();
+        ctrl.execute(PlayerCommand::SetReplayGain(ReplayGainMode::Track))
+            .unwrap();
+        ctrl.execute(PlayerCommand::SetCrossfadeSecs(3.5)).unwrap();
+        ctrl.execute(PlayerCommand::SetGapless(false)).unwrap();
 
         assert_eq!(ctrl.backend().dsp.eq.preset, EqPreset::Rock);
         assert!((ctrl.backend().dsp.balance - (-0.5)).abs() < f32::EPSILON);
         assert!((ctrl.backend().dsp.speed - 1.5).abs() < f32::EPSILON);
+        assert_eq!(ctrl.backend().dsp.replaygain, ReplayGainMode::Track);
+        assert!((ctrl.backend().dsp.crossfade_secs - 3.5).abs() < f32::EPSILON);
+        assert!(!ctrl.backend().dsp.gapless);
+    }
+
+    #[test]
+    fn parse_lrc_lyrics_and_find_active_line() {
+        let lrc = "\
+[ar:Velvet Artist]
+[00:05.00]First line
+[00:12.50][01:00.00]Chorus line
+[00:20.00]Second verse
+";
+        let lyrics = parse_lyrics(lrc);
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines.len(), 4);
+        assert_eq!(lyrics.lines[0].text, "First line");
+        assert_eq!(lyrics.lines[1].text, "Chorus line");
+        assert_eq!(lyrics.lines[2].text, "Second verse");
+        assert_eq!(lyrics.lines[3].text, "Chorus line");
+
+        assert_eq!(lyrics.active_line_index(Duration::from_secs(2)), None);
+        assert_eq!(lyrics.active_line_index(Duration::from_secs(6)), Some(0));
+        assert_eq!(lyrics.active_line_index(Duration::from_secs(15)), Some(1));
+        assert_eq!(lyrics.active_line_index(Duration::from_secs(65)), Some(3));
+    }
+
+    #[test]
+    fn replaygain_parser_and_tag_editor_work() {
+        assert!((parse_replaygain_db("-6.50 dB").unwrap() - (-6.5)).abs() < 1e-4);
+        assert!((parse_replaygain_db("+2.25db").unwrap() - 2.25).abs() < 1e-4);
+        assert!(parse_replaygain_db("invalid").is_none());
+
+        let mut meta = TrackMetadata::default();
+        let edit = TrackTagEdit {
+            title: " Midnight ".into(),
+            artist: "Velvet".into(),
+            album: "Sessions".into(),
+            genre: "Jazz".into(),
+            year: "2027".into(),
+            track_number: "4".into(),
+            comment: "Mastered".into(),
+        };
+        edit.apply_to(&mut meta);
+        assert_eq!(meta.title.as_deref(), Some("Midnight"));
+        assert_eq!(meta.year, Some(2027));
+        assert_eq!(meta.track_number, Some(4));
+    }
+
+    #[test]
+    fn saved_playlists_crud_and_persistence() {
+        let mut lib = MusicLibrary::new();
+        let t1 = make_track("One", 120);
+        let t2 = make_track("Two", 180);
+        lib.upsert_tracks([&t1, &t2]);
+
+        lib.save_named_playlist("Chill Mix", vec![t1.path.clone(), t2.path.clone()]);
+        assert_eq!(lib.saved_playlist_groups("").len(), 1);
+        assert_eq!(lib.saved_playlist_track_indices("Chill Mix", "").len(), 2);
+
+        let json = serde_json::to_string(&lib).unwrap();
+        let restored: MusicLibrary = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.saved_playlists.len(), 1);
+
+        assert!(lib.delete_named_playlist("Chill Mix"));
+        assert!(lib.saved_playlists.is_empty());
     }
 }

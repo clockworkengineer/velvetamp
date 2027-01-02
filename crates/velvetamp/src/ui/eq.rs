@@ -1,5 +1,7 @@
 use eframe::egui::{self, Align, ComboBox, Layout, RichText, Slider};
-use velvetamp_core::{DspSettings, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlayerCommand};
+use velvetamp_core::{
+    DspSettings, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlayerCommand, ReplayGainMode,
+};
 
 use crate::theme::ThemePalette;
 use crate::ui::card_frame;
@@ -188,6 +190,62 @@ pub fn render_eq_drawer(
                         }
                     }
                 });
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Playback FX row: ReplayGain + Gapless + Crossfade
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("REPLAYGAIN")
+                    .strong()
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            for &mode in ReplayGainMode::ALL {
+                if ui
+                    .selectable_label(dsp.replaygain == mode, mode.label())
+                    .clicked()
+                {
+                    commands.push(PlayerCommand::SetReplayGain(mode));
+                }
+            }
+
+            ui.separator();
+
+            let mut gapless = dsp.gapless;
+            if ui
+                .checkbox(&mut gapless, "Gapless")
+                .on_hover_text("Seamless transitions between consecutive tracks")
+                .changed()
+            {
+                commands.push(PlayerCommand::SetGapless(gapless));
+            }
+
+            ui.separator();
+
+            ui.label(
+                RichText::new(format!("CROSSFADE ({:.1}s)", dsp.crossfade_secs))
+                    .strong()
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            let mut cf = dsp.crossfade_secs;
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 110.0;
+                if ui
+                    .add(
+                        Slider::new(&mut cf, 0.0..=10.0)
+                            .step_by(0.5)
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    commands.push(PlayerCommand::SetCrossfadeSecs(cf));
+                }
             });
         });
     });

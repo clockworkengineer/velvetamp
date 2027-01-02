@@ -30,7 +30,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+raw-window-handle.workspace = true
 rfd.workspace = true
+souvlaki.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.31", features = ["android-native-activity"] }

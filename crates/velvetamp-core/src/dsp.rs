@@ -127,14 +127,42 @@ impl EqualizerSettings {
     }
 }
 
+/// ReplayGain loudness normalization mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReplayGainMode {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+impl ReplayGainMode {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Track, Self::Album];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Track => "Track",
+            Self::Album => "Album",
+        }
+    }
+}
+
 /// Full real-time DSP configuration applied to audio output.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DspSettings {
     pub eq: EqualizerSettings,
     /// Stereo balance in `[-1.0, 1.0]` (`-1.0` full left, `0.0` center, `+1.0` full right).
     pub balance: f32,
     /// Playback speed multiplier (`0.5..=2.0`, default `1.0`).
     pub speed: f32,
+    /// ReplayGain loudness normalization mode.
+    pub replaygain: ReplayGainMode,
+    /// Smooth crossfade duration in seconds (`0.0..=10.0`, `0.0` = disabled).
+    pub crossfade_secs: f32,
+    /// Enable gapless transitions when crossfade is off.
+    pub gapless: bool,
 }
 
 impl Default for DspSettings {
@@ -143,6 +171,9 @@ impl Default for DspSettings {
             eq: EqualizerSettings::default(),
             balance: 0.0,
             speed: 1.0,
+            replaygain: ReplayGainMode::Off,
+            crossfade_secs: 0.0,
+            gapless: true,
         }
     }
 }

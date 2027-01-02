@@ -21,6 +21,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "VelvetAmp",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(VelvetAmpApp::new(initial_paths)))),
+        Box::new(move |cc| Ok(Box::new(VelvetAmpApp::new_with_cc(initial_paths, Some(cc))))),
     )
 }

@@ -2,6 +2,7 @@ pub mod cover;
 pub mod deck;
 pub mod eq;
 pub mod library;
+pub mod lyrics;
 pub mod modals;
 pub mod playlist;
 

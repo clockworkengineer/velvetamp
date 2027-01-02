@@ -45,6 +45,14 @@ impl VelvetAmpApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
+                            .add(Button::new("ℹ").min_size(vec2(24.0, 24.0)))
+                            .on_hover_text("About VelvetAmp & Support")
+                            .clicked()
+                        {
+                            self.show_about_modal = !self.show_about_modal;
+                        }
+
+                        if ui
                             .add(Button::new("?").min_size(vec2(24.0, 24.0)))
                             .on_hover_text("Keyboard Shortcuts (?)")
                             .clicked()
@@ -117,6 +125,23 @@ impl VelvetAmpApp {
                                 }
                             }
                         });
+
+                        let lyrics_fill = toggle_fill(self.show_lyrics, p);
+                        if ui
+                            .add(
+                                Button::new(RichText::new("🎤").color(if self.show_lyrics {
+                                    Color32::WHITE
+                                } else {
+                                    p.text_primary
+                                }))
+                                .fill(lyrics_fill)
+                                .min_size(vec2(28.0, 24.0)),
+                            )
+                            .on_hover_text("Toggle Synchronized Lyrics Panel (Y)")
+                            .clicked()
+                        {
+                            self.show_lyrics = !self.show_lyrics;
+                        }
 
                         let eq_active = self.show_eq_drawer
                             || (snap.dsp.eq.enabled && !snap.dsp.eq.is_flat());

@@ -91,18 +91,35 @@ impl AudioTransport for RodioBackend {
         })?;
         let duration = decoder.total_duration();
 
-        // Stop any existing sink cleanly before creating the new one.
-        if let Some(old_sink) = self.sink.take() {
-            old_sink.stop();
-        }
-        self.reset_levels();
-
-        let speed = self
+        let (speed, crossfade_secs) = self
             .dsp
             .lock()
-            .map(|g| g.settings.speed)
-            .unwrap_or(1.0)
-            .clamp(0.5, 2.0);
+            .map(|g| (g.settings.speed.clamp(0.5, 2.0), g.settings.crossfade_secs))
+            .unwrap_or((1.0, 0.0));
+
+        // Crossfade out the previous sink on a tiny fade thread if actively playing and crossfade > 0.
+        let mut fade_in_secs = 0.0_f32;
+        if let Some(old_sink) = self.sink.take() {
+            if crossfade_secs > 0.1 && !old_sink.is_paused() && !old_sink.empty() {
+                fade_in_secs = crossfade_secs;
+                let start_vol = self.volume;
+                std::thread::spawn(move || {
+                    let steps = ((crossfade_secs * 1000.0) / 30.0).max(1.0) as u32;
+                    for step in 1..=steps {
+                        let frac = 1.0 - (step as f32 / steps as f32);
+                        old_sink.set_volume((start_vol * frac).max(0.0));
+                        std::thread::sleep(Duration::from_millis(30));
+                        if old_sink.empty() {
+                            break;
+                        }
+                    }
+                    old_sink.stop();
+                });
+            } else {
+                old_sink.stop();
+            }
+        }
+        self.reset_levels();
 
         let handle = self.ensure_stream()?;
         let sink = Sink::try_new(handle)
@@ -113,9 +130,9 @@ impl AudioTransport for RodioBackend {
 
         // Pipeline:
         // [Background thread: File(256KB) -> Symphonia Decoder -> Lock-Free 2s PCM Ring Buffer]
-        // [Real-time audio callback: Ring Pop -> DspSource (instant EQ/balance) -> Lightweight Raw Tap]
+        // [Real-time audio callback: Ring Pop -> DspSource (instant EQ/ReplayGain/fade-in) -> Raw Tap]
         let buffered = BufferedSource::new(decoder.convert_samples::<f32>(), PCM_BUFFER_SECS);
-        let dsp_source = DspSource::new(buffered, Arc::clone(&self.dsp));
+        let dsp_source = DspSource::with_fade_in(buffered, Arc::clone(&self.dsp), fade_in_secs);
         let metered = MeteringSource::new(dsp_source, Arc::clone(&self.meter_tap));
         sink.append(metered);
 
@@ -183,6 +200,14 @@ impl AudioDspControl for RodioBackend {
         }
         if let Some(sink) = &self.sink {
             sink.set_speed(settings.speed.clamp(0.5, 2.0));
+        }
+    }
+
+    fn set_track_replaygain(&mut self, track_db: Option<f32>, album_db: Option<f32>) {
+        if let Ok(mut guard) = self.dsp.lock() {
+            guard.replaygain_track_db = track_db;
+            guard.replaygain_album_db = album_db;
+            guard.version = guard.version.wrapping_add(1);
         }
     }
 }

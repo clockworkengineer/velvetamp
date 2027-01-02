@@ -3,12 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::Source;
-use velvetamp_core::{DspSettings, EQ_BAND_FREQS};
+use velvetamp_core::{DspSettings, EQ_BAND_FREQS, ReplayGainMode};
 
 /// Shared live DSP state updated from the UI thread and polled by the audio thread.
 #[derive(Debug, Clone, Default)]
 pub struct SharedDspState {
     pub settings: DspSettings,
+    pub replaygain_track_db: Option<f32>,
+    pub replaygain_album_db: Option<f32>,
     pub version: u64,
 }
 
@@ -102,12 +104,18 @@ pub struct DspSource<S> {
     shared: Arc<Mutex<SharedDspState>>,
     applied_version: u64,
     settings: DspSettings,
+    replaygain_track_db: Option<f32>,
+    replaygain_album_db: Option<f32>,
     bands: [BiquadBand; 10],
     preamp_linear: f32,
+    replaygain_linear: f32,
     left_gain: f32,
     right_gain: f32,
     eq_active: bool,
     balance_active: bool,
+    replaygain_active: bool,
+    fade_in_total: usize,
+    fade_in_pos: usize,
     channels: usize,
     sample_rate: f32,
     channel_cursor: usize,
@@ -119,24 +127,47 @@ where
     S: Source<Item = f32>,
 {
     pub fn new(inner: S, shared: Arc<Mutex<SharedDspState>>) -> Self {
+        Self::with_fade_in(inner, shared, 0.0)
+    }
+
+    pub fn with_fade_in(inner: S, shared: Arc<Mutex<SharedDspState>>, fade_in_secs: f32) -> Self {
         let channels = inner.channels().max(1) as usize;
         let sample_rate = inner.sample_rate().max(8_000) as f32;
-        let initial = shared
+        let (settings, rg_t, rg_a, version) = shared
             .lock()
-            .map(|g| (g.settings, g.version))
+            .map(|g| {
+                (
+                    g.settings,
+                    g.replaygain_track_db,
+                    g.replaygain_album_db,
+                    g.version,
+                )
+            })
             .unwrap_or_default();
+
+        let fade_in_total = if fade_in_secs > 0.05 {
+            (sample_rate * channels as f32 * fade_in_secs.clamp(0.0, 10.0)) as usize
+        } else {
+            0
+        };
 
         let mut source = Self {
             inner,
             shared,
-            applied_version: initial.1,
-            settings: initial.0,
+            applied_version: version,
+            settings,
+            replaygain_track_db: rg_t,
+            replaygain_album_db: rg_a,
             bands: [BiquadBand::default(); 10],
             preamp_linear: 1.0,
+            replaygain_linear: 1.0,
             left_gain: 1.0,
             right_gain: 1.0,
             eq_active: false,
             balance_active: false,
+            replaygain_active: false,
+            fade_in_total,
+            fade_in_pos: 0,
             channels,
             sample_rate,
             channel_cursor: 0,
@@ -150,13 +181,20 @@ where
         let updated = if let Ok(guard) = self.shared.try_lock()
             && guard.version != self.applied_version
         {
-            Some((guard.settings, guard.version))
+            Some((
+                guard.settings,
+                guard.replaygain_track_db,
+                guard.replaygain_album_db,
+                guard.version,
+            ))
         } else {
             None
         };
 
-        if let Some((settings, version)) = updated {
+        if let Some((settings, rg_t, rg_a, version)) = updated {
             self.settings = settings;
+            self.replaygain_track_db = rg_t;
+            self.replaygain_album_db = rg_a;
             self.applied_version = version;
             self.recompute_coefficients();
         }
@@ -183,6 +221,22 @@ where
             for band in &mut self.bands {
                 band.bypass = true;
             }
+        }
+
+        // ReplayGain linear gain
+        let rg_db = match self.settings.replaygain {
+            ReplayGainMode::Off => None,
+            ReplayGainMode::Track => self.replaygain_track_db.or(self.replaygain_album_db),
+            ReplayGainMode::Album => self.replaygain_album_db.or(self.replaygain_track_db),
+        };
+        if let Some(db) = rg_db
+            && db.abs() > 0.05
+        {
+            self.replaygain_linear = 10.0_f32.powf(db.clamp(-24.0, 24.0) / 20.0);
+            self.replaygain_active = true;
+        } else {
+            self.replaygain_linear = 1.0;
+            self.replaygain_active = false;
         }
 
         // Balance: -1.0 attenuates right to 0; +1.0 attenuates left to 0.
@@ -222,8 +276,13 @@ where
         let ch = self.channel_cursor;
         self.channel_cursor = (self.channel_cursor + 1) % self.channels;
 
-        if !self.eq_active && !self.balance_active {
+        let fading_in = self.fade_in_pos < self.fade_in_total;
+        if !self.eq_active && !self.balance_active && !self.replaygain_active && !fading_in {
             return Some(sample);
+        }
+
+        if self.replaygain_active {
+            sample *= self.replaygain_linear;
         }
 
         if self.eq_active {
@@ -239,6 +298,12 @@ where
             } else if ch == 1 {
                 sample *= self.right_gain;
             }
+        }
+
+        if fading_in {
+            let ramp = self.fade_in_pos as f32 / self.fade_in_total as f32;
+            self.fade_in_pos += 1;
+            sample *= ramp;
         }
 
         Some(soft_limit(sample))

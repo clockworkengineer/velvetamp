@@ -96,7 +96,7 @@ mod option_duration_ms {
 
 /// Rich tag and stream metadata extracted from an audio file.
 /// Shared as the single source of truth by both `Track` and `LibraryTrack`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrackMetadata {
     pub title: Option<String>,
@@ -113,6 +113,65 @@ pub struct TrackMetadata {
     pub channels: Option<u8>,
     pub file_size_bytes: Option<u64>,
     pub has_cover_art: bool,
+    pub replaygain_track_db: Option<f32>,
+    pub replaygain_album_db: Option<f32>,
+}
+
+/// Editable subset of track tag metadata written back to audio files via the Tag Editor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackTagEdit {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    pub year: String,
+    pub track_number: String,
+    pub comment: String,
+}
+
+impl TrackTagEdit {
+    pub fn from_metadata(meta: &TrackMetadata) -> Self {
+        Self {
+            title: meta.title.clone().unwrap_or_default(),
+            artist: meta.artist.clone().unwrap_or_default(),
+            album: meta.album.clone().unwrap_or_default(),
+            genre: meta.genre.clone().unwrap_or_default(),
+            year: meta.year.map(|y| y.to_string()).unwrap_or_default(),
+            track_number: meta.track_number.map(|n| n.to_string()).unwrap_or_default(),
+            comment: meta.comment.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Applies edited fields onto `meta` in memory.
+    pub fn apply_to(&self, meta: &mut TrackMetadata) {
+        let non_empty = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        meta.title = non_empty(&self.title);
+        meta.artist = non_empty(&self.artist);
+        meta.album = non_empty(&self.album);
+        meta.genre = non_empty(&self.genre);
+        meta.comment = non_empty(&self.comment);
+        meta.year = self.year.trim().parse::<u32>().ok();
+        meta.track_number = self.track_number.trim().parse::<u32>().ok();
+    }
+}
+
+/// Parses a ReplayGain string such as `"-6.42 dB"` or `"+1.5 dB"` into decibels.
+pub fn parse_replaygain_db(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim_end_matches("DB")
+        .trim();
+    let val: f32 = cleaned.parse().ok()?;
+    if val.is_finite() {
+        Some(val.clamp(-24.0, 24.0))
+    } else {
+        None
+    }
 }
 
 impl TrackMetadata {
@@ -232,7 +291,7 @@ fn trimmed_or<'a>(opt: &'a Option<String>, fallback: &'a str) -> &'a str {
 }
 
 /// An audio track in a playlist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub id: TrackId,
     pub path: PathBuf,

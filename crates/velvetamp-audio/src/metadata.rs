@@ -2,11 +2,15 @@ use std::fs;
 use std::path::Path;
 
 use image::imageops::FilterType;
+use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::picture::PictureType;
-use lofty::prelude::Accessor;
-use lofty::tag::Tag;
-use velvetamp_core::{MetadataReader, Track, TrackMetadata};
+use lofty::prelude::{Accessor, TagExt};
+use lofty::tag::{ItemKey, Tag};
+use velvetamp_core::{
+    CoreError, CoreResult, Lyrics, MetadataReader, Track, TrackMetadata, TrackTagEdit,
+    parse_lyrics, parse_replaygain_db,
+};
 
 /// Concrete `MetadataReader` backed by `lofty`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -39,8 +43,8 @@ const SIDECAR_COVERS: &[&str] = &[
     "front.png",
 ];
 
-/// Reads tag and stream metadata from an audio file, falling back gracefully to filename-only
-/// metadata if the file has no tags or cannot be inspected by `lofty`.
+/// Reads tag, stream, and ReplayGain metadata from an audio file, falling back gracefully
+/// to filename-only metadata if the file has no tags or cannot be inspected by `lofty`.
 pub fn read_track_from_path(path: &Path) -> Track {
     let mut metadata = TrackMetadata::default();
 
@@ -67,18 +71,96 @@ pub fn read_track_from_path(path: &Path) -> Track {
             metadata.year = tag.year();
             metadata.track_number = tag.track();
             metadata.has_cover_art = !tag.pictures().is_empty();
+            metadata.replaygain_track_db = tag
+                .get_string(&ItemKey::ReplayGainTrackGain)
+                .and_then(parse_replaygain_db);
+            metadata.replaygain_album_db = tag
+                .get_string(&ItemKey::ReplayGainAlbumGain)
+                .and_then(parse_replaygain_db);
         }
     }
 
     Track::with_metadata(path.to_path_buf(), metadata)
 }
 
+/// Writes edited tag metadata back to the audio file on disk using `lofty`.
+pub fn write_track_tags(path: &Path, edit: &TrackTagEdit) -> CoreResult<()> {
+    let mut tagged = lofty::read_from_path(path)
+        .map_err(|e| CoreError::AudioBackend(format!("failed to read tags: {e}")))?;
+
+    let tag_type = tagged.primary_tag_type();
+    let tag = match tagged.primary_tag_mut() {
+        Some(t) => t,
+        None => {
+            tagged.insert_tag(Tag::new(tag_type));
+            tagged
+                .primary_tag_mut()
+                .ok_or_else(|| CoreError::AudioBackend("failed to create tag".into()))?
+        }
+    };
+
+    let set_or_remove = |t: &mut Tag, val: &str, setter: fn(&mut Tag, String), remover: fn(&mut Tag)| {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            remover(t);
+        } else {
+            setter(t, trimmed.to_string());
+        }
+    };
+
+    set_or_remove(tag, &edit.title, Tag::set_title, Tag::remove_title);
+    set_or_remove(tag, &edit.artist, Tag::set_artist, Tag::remove_artist);
+    set_or_remove(tag, &edit.album, Tag::set_album, Tag::remove_album);
+    set_or_remove(tag, &edit.genre, Tag::set_genre, Tag::remove_genre);
+    set_or_remove(tag, &edit.comment, Tag::set_comment, Tag::remove_comment);
+
+    if let Ok(year) = edit.year.trim().parse::<u32>() {
+        tag.set_year(year);
+    } else {
+        tag.remove_year();
+    }
+
+    if let Ok(track_num) = edit.track_number.trim().parse::<u32>() {
+        tag.set_track(track_num);
+    } else {
+        tag.remove_track();
+    }
+
+    tag.save_to_path(path, WriteOptions::default())
+        .map_err(|e| CoreError::AudioBackend(format!("failed to save tags: {e}")))?;
+    Ok(())
+}
+
+/// Loads synchronized (`.lrc`) or unsynced lyrics for `path`:
+/// 1. Sidecar `<stem>.lrc` in the same directory
+/// 2. Embedded `Lyrics` tag via `lofty`
+pub fn load_lyrics_for_track(path: &Path) -> Option<Lyrics> {
+    let lrc_path = path.with_extension("lrc");
+    if lrc_path.is_file()
+        && let Ok(text) = fs::read_to_string(&lrc_path)
+    {
+        let parsed = parse_lyrics(&text);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+
+    if let Ok(tagged) = lofty::read_from_path(path)
+        && let Some(tag) = primary_or_first_tag(&tagged)
+        && let Some(raw) = tag.get_string(&ItemKey::Lyrics)
+    {
+        let parsed = parse_lyrics(raw);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+
+    None
+}
+
 /// Extracts embedded album art from an audio file's tags, or falls back to a sidecar
 /// cover image (`cover.jpg`, `folder.jpg`, etc.) in the track's directory.
-///
-/// Images larger than `max_dim` pixels are smoothly downscaled to save memory and upload time.
 pub fn extract_cover_art(path: &Path, max_dim: u32) -> Option<CoverArt> {
-    // 1. Try embedded tag picture via lofty.
     if let Ok(tagged_file) = lofty::read_from_path(path)
         && let Some(tag) = primary_or_first_tag(&tagged_file)
     {
@@ -95,7 +177,6 @@ pub fn extract_cover_art(path: &Path, max_dim: u32) -> Option<CoverArt> {
         }
     }
 
-    // 2. Fallback to sidecar cover image in the same directory.
     if let Some(dir) = path.parent() {
         for name in SIDECAR_COVERS {
             let candidate = dir.join(name);

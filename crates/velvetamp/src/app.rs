@@ -7,19 +7,23 @@ use std::time::Duration;
 use eframe::egui::{
     self, Align, Button, Color32, Frame, Key, Layout, Margin, ProgressBar, RichText, vec2,
 };
-use velvetamp_audio::{LoftyMetadataReader, RodioBackend};
+use velvetamp_audio::{LoftyMetadataReader, RodioBackend, write_track_tags};
 use velvetamp_core::{
     JsonFileRepository, MetadataReader, MusicLibrary, PlaybackState, PlayerCommand,
-    PlayerController, Repository, SUPPORTED_EXTENSIONS, SessionState, Track, TrackId, is_m3u_path,
-    is_supported_audio_path, load_m3u_file, save_m3u_file,
+    PlayerController, Repository, SUPPORTED_EXTENSIONS, SessionState, Track, TrackId,
+    TrackTagEdit, is_m3u_path, is_supported_audio_path, load_m3u_file, save_m3u_file,
 };
 
+use crate::media_controls::OsMediaControls;
 use crate::scanner::{ActiveScan, BackgroundLibrarySaver, ScanEvent, spawn_folder_scan};
 use crate::theme::{ThemeId, apply_theme};
 use crate::ui::cover::CoverArtCache;
 use crate::ui::eq::render_eq_drawer;
 use crate::ui::library::{LibraryNavLevel, LibraryUiState};
-use crate::ui::modals::{render_shortcuts_modal, render_track_inspector_modal};
+use crate::ui::lyrics::{LyricsCache, render_lyrics_panel};
+use crate::ui::modals::{
+    render_about_modal, render_shortcuts_modal, render_track_inspector_modal,
+};
 use crate::ui::playlist::PlaylistFilterCache;
 use crate::ui::{banner_frame, toggle_fill};
 use crate::visualizer::VisualizerMode;
@@ -55,19 +59,25 @@ pub struct VelvetAmpApp {
     library_saver: BackgroundLibrarySaver,
     pub(crate) window: WindowManager,
     pub(crate) cover_cache: CoverArtCache,
+    pub(crate) lyrics_cache: LyricsCache,
+    media_controls: OsMediaControls,
     pub(crate) playlist_cache: PlaylistFilterCache,
     pub(crate) active_tab: MainTab,
     pub(crate) active_scan: Option<ActiveScan>,
     pub(crate) search_query: String,
+    pub(crate) new_playlist_name: String,
     pub(crate) favorites_only: bool,
     pub(crate) seeking_secs: Option<f64>,
     pub(crate) theme_id: ThemeId,
     applied_theme: Option<ThemeId>,
     pub(crate) visualizer_mode: VisualizerMode,
     pub(crate) show_eq_drawer: bool,
+    pub(crate) show_lyrics: bool,
     pub(crate) show_remaining_time: bool,
     pub(crate) show_shortcuts_modal: bool,
+    pub(crate) show_about_modal: bool,
     pub(crate) inspector_track_idx: Option<usize>,
+    pub(crate) editing_tags: Option<TrackTagEdit>,
     pub(crate) status_toast: Option<String>,
     last_played_track_id: Option<TrackId>,
     pub(crate) focus_search_next_frame: bool,
@@ -75,6 +85,13 @@ pub struct VelvetAmpApp {
 
 impl VelvetAmpApp {
     pub fn new(initial_paths: Vec<PathBuf>) -> Self {
+        Self::new_with_cc(initial_paths, None)
+    }
+
+    pub fn new_with_cc(
+        initial_paths: Vec<PathBuf>,
+        cc: Option<&eframe::CreationContext<'_>>,
+    ) -> Self {
         let backend = RodioBackend::new();
         let mut controller = PlayerController::new(backend);
         let metadata_reader: Arc<dyn MetadataReader> = Arc::new(LoftyMetadataReader);
@@ -114,19 +131,25 @@ impl VelvetAmpApp {
             library_saver: BackgroundLibrarySaver::new(library_repo),
             window,
             cover_cache: CoverArtCache::default(),
+            lyrics_cache: LyricsCache::default(),
+            media_controls: OsMediaControls::new(cc),
             playlist_cache: PlaylistFilterCache::default(),
             active_tab,
             active_scan: None,
             search_query: String::new(),
+            new_playlist_name: String::new(),
             favorites_only: false,
             seeking_secs: None,
             theme_id,
             applied_theme: None,
             visualizer_mode,
             show_eq_drawer: session.show_eq_drawer,
+            show_lyrics: false,
             show_remaining_time: session.show_remaining_time,
             show_shortcuts_modal: false,
+            show_about_modal: false,
             inspector_track_idx: None,
+            editing_tags: None,
             status_toast: None,
             last_played_track_id: None,
             focus_search_next_frame: false,
@@ -580,6 +603,9 @@ impl VelvetAmpApp {
             if i.key_pressed(Key::E) {
                 self.show_eq_drawer = !self.show_eq_drawer;
             }
+            if i.key_pressed(Key::Y) {
+                self.show_lyrics = !self.show_lyrics;
+            }
             if i.key_pressed(Key::V) {
                 self.visualizer_mode = self.visualizer_mode.cycle();
             }
@@ -632,21 +658,30 @@ impl eframe::App for VelvetAmpApp {
         }
 
         self.window.track_geometry(ctx);
+        for cmd in self.media_controls.poll_commands() {
+            let _ = self.controller.execute(cmd);
+        }
         self.controller.tick();
         self.poll_active_scan();
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
-        let current_cover = self
+        let current_track_ref = self
             .controller
             .playlist()
             .current_track()
             .map(|t| (t.id, t.path.as_path()));
-        self.cover_cache.sync_for_track(ctx, current_cover);
+        self.cover_cache.sync_for_track(ctx, current_track_ref);
+        self.lyrics_cache.sync_for_track(current_track_ref);
 
         let snap = self.controller.snapshot();
         self.window
             .update_title(ctx, self.controller.playlist().current_track(), snap.state);
+        self.media_controls.sync(
+            self.controller.playlist().current_track(),
+            snap.state,
+            snap.position,
+        );
 
         if snap.state == PlaybackState::Playing
             && let Some(track) = self.controller.playlist().current_track()
@@ -769,6 +804,19 @@ impl eframe::App for VelvetAmpApp {
                     }
                 }
 
+                if self.show_lyrics && !self.window.compact_mode {
+                    ui.add_space(10.0);
+                    if let Some(seek_pos) = render_lyrics_panel(
+                        ui,
+                        self.lyrics_cache.lyrics(),
+                        snap.position,
+                        &mut self.show_lyrics,
+                        palette,
+                    ) {
+                        let _ = self.controller.execute(PlayerCommand::Seek(seek_pos));
+                    }
+                }
+
                 if !self.window.compact_mode {
                     ui.add_space(10.0);
 
@@ -815,12 +863,37 @@ impl eframe::App for VelvetAmpApp {
 
         if let Some(idx) = self.inspector_track_idx {
             let mut open = true;
-            render_track_inspector_modal(ctx, self.controller.playlist().get(idx), &mut open, palette);
+            let saved_edit = render_track_inspector_modal(
+                ctx,
+                self.controller.playlist().get(idx),
+                &mut open,
+                &mut self.editing_tags,
+                palette,
+            );
+            if let Some(edit) = saved_edit
+                && let Some(track) = self.controller.playlist_mut().get_mut(idx)
+            {
+                let path = track.path.clone();
+                match write_track_tags(&path, &edit) {
+                    Ok(()) => {
+                        edit.apply_to(&mut track.metadata);
+                        let updated_track = track.clone();
+                        self.library_ui.library.upsert_track(&updated_track);
+                        self.save_library_async();
+                        self.status_toast = Some("Saved updated tags to audio file.".to_string());
+                    }
+                    Err(e) => {
+                        self.status_toast = Some(format!("Tag save failed: {e}"));
+                    }
+                }
+            }
             if !open {
                 self.inspector_track_idx = None;
+                self.editing_tags = None;
             }
         }
         render_shortcuts_modal(ctx, &mut self.show_shortcuts_modal, palette);
+        render_about_modal(ctx, &mut self.show_about_modal, palette);
 
         self.window.sync_viewport_mode(ctx, self.show_eq_drawer);
     }

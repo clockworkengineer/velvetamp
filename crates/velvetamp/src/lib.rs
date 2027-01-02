@@ -2,6 +2,7 @@
 //! the desktop binary (`main.rs`) and the Android `cdylib` (`android_main`).
 
 pub mod app;
+pub mod media_controls;
 pub mod scanner;
 pub mod theme;
 pub mod ui;
