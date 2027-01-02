@@ -17,6 +17,18 @@ if (-not (Get-Command cargo-apk -ErrorAction SilentlyContinue)) {
 
 Push-Location $RepoRoot
 rustup target add aarch64-linux-android x86_64-linux-android
+$Keystore = Join-Path $PSScriptRoot "velvetamp-release.keystore"
+if (-not (Test-Path $Keystore)) {
+    Write-Host "[Android] Generating release signing keystore..." -ForegroundColor Cyan
+    & keytool -genkeypair -v `
+        -keystore $Keystore `
+        -alias velvetamp `
+        -keyalg RSA -keysize 2048 -validity 10000 `
+        -storepass velvetamp-release-store `
+        -keypass velvetamp-release-store `
+        -dname "CN=VelvetAmp, OU=Release, O=VelvetAmp, L=Internet, S=NA, C=US"
+}
+
 Write-Host "[Android] Building VelvetAmp release APK via cargo-apk..." -ForegroundColor Cyan
 cargo apk build --release -p velvetamp --lib
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }

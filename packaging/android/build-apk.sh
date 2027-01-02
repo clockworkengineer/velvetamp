@@ -18,6 +18,18 @@ fi
 cd "$REPO_ROOT"
 rustup target add aarch64-linux-android x86_64-linux-android
 
+KEYSTORE="$SCRIPT_DIR/velvetamp-release.keystore"
+if [ ! -f "$KEYSTORE" ]; then
+    echo "[Android] Generating release signing keystore..."
+    keytool -genkeypair -v \
+        -keystore "$KEYSTORE" \
+        -alias velvetamp \
+        -keyalg RSA -keysize 2048 -validity 10000 \
+        -storepass velvetamp-release-store \
+        -keypass velvetamp-release-store \
+        -dname "CN=VelvetAmp, OU=Release, O=VelvetAmp, L=Internet, S=NA, C=US"
+fi
+
 echo "[Android] Building VelvetAmp release APK via cargo-apk..."
 cargo apk build --release -p velvetamp --lib
 

@@ -54,6 +54,10 @@ res = "../../packaging/android/res"
 min_sdk_version = 24
 target_sdk_version = 34
 
+[package.metadata.android.signing.release]
+path = "../../packaging/android/velvetamp-release.keystore"
+keystore_password = "velvetamp-release-store"
+
 [[package.metadata.android.uses_permission]]
 name = "android.permission.READ_MEDIA_AUDIO"
 

@@ -2,6 +2,7 @@
 /target
 /dist
 /packaging/android/res/
+/packaging/android/*.keystore
 **/*.rs.bk
 *.pdb
 
