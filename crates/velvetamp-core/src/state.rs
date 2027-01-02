@@ -139,6 +139,7 @@ pub enum PlayerCommand {
     ToggleFavorite(usize),
     EnqueueNext(usize),
     ClearQueue,
+    PlayStream { name: String, url: String },
 }
 
 /// Read-only snapshot of player state for rendering a UI frame.
@@ -146,6 +147,7 @@ pub enum PlayerCommand {
 pub struct PlayerSnapshot {
     pub state: PlaybackState,
     pub current_index: Option<usize>,
+    pub active_stream_name: Option<String>,
     pub position: Duration,
     pub duration: Option<Duration>,
     pub volume: f32,

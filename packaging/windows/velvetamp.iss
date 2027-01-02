@@ -1,6 +1,6 @@
 ; VelvetAmp Inno Setup Installer Script
 #define MyAppName "VelvetAmp"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "VelvetAmp"
 #define MyAppURL "https://github.com/velvetamp/velvetamp"
 #define MyAppExeName "velvetamp.exe"

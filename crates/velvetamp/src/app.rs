@@ -2,21 +2,27 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Button, Color32, Frame, Key, Layout, Margin, ProgressBar, RichText, vec2,
+    self, Align, Button, Color32, Frame, Key, Layout, Margin, ProgressBar, RichText,
+    ViewportCommand, vec2,
 };
-use velvetamp_audio::{LoftyMetadataReader, RodioBackend, write_track_tags};
+use velvetamp_audio::{
+    LoftyMetadataReader, RodioBackend, scan_and_write_replaygain, write_track_tags,
+};
 use velvetamp_core::{
-    JsonFileRepository, MetadataReader, MusicLibrary, PlaybackState, PlayerCommand,
-    PlayerController, Repository, SUPPORTED_EXTENSIONS, SessionState, Track, TrackId,
-    TrackTagEdit, is_m3u_path, is_supported_audio_path, load_m3u_file, save_m3u_file,
+    AudioDspControl, CoreResult, JsonFileRepository, MetadataReader, MusicLibrary, PlaybackState,
+    PlayerCommand, PlayerController, Repository, SUPPORTED_EXTENSIONS, SessionState, Track,
+    TrackId, TrackTagEdit, is_m3u_path, is_supported_audio_path, load_m3u_file, save_m3u_file,
 };
 
 use crate::media_controls::OsMediaControls;
 use crate::scanner::{ActiveScan, BackgroundLibrarySaver, ScanEvent, spawn_folder_scan};
 use crate::theme::{ThemeId, apply_theme};
+use crate::tray::{OsTray, TrayAction};
 use crate::ui::cover::CoverArtCache;
 use crate::ui::eq::render_eq_drawer;
 use crate::ui::library::{LibraryNavLevel, LibraryUiState};
@@ -25,6 +31,7 @@ use crate::ui::modals::{
     render_about_modal, render_shortcuts_modal, render_track_inspector_modal,
 };
 use crate::ui::playlist::PlaylistFilterCache;
+use crate::ui::waveform::WaveformCache;
 use crate::ui::{banner_frame, toggle_fill};
 use crate::visualizer::VisualizerMode;
 use crate::window::WindowManager;
@@ -60,12 +67,20 @@ pub struct VelvetAmpApp {
     pub(crate) window: WindowManager,
     pub(crate) cover_cache: CoverArtCache,
     pub(crate) lyrics_cache: LyricsCache,
+    pub(crate) waveform_cache: WaveformCache,
     media_controls: OsMediaControls,
+    tray: OsTray,
+    window_visible: bool,
+    rg_scan_rx: Option<Receiver<(PathBuf, CoreResult<f32>)>>,
     pub(crate) playlist_cache: PlaylistFilterCache,
     pub(crate) active_tab: MainTab,
     pub(crate) active_scan: Option<ActiveScan>,
     pub(crate) search_query: String,
     pub(crate) new_playlist_name: String,
+    pub(crate) bookmark_label: String,
+    pub(crate) radio_name: String,
+    pub(crate) radio_url: String,
+    pub(crate) radio_genre: String,
     pub(crate) favorites_only: bool,
     pub(crate) seeking_secs: Option<f64>,
     pub(crate) theme_id: ThemeId,
@@ -80,6 +95,8 @@ pub struct VelvetAmpApp {
     pub(crate) editing_tags: Option<TrackTagEdit>,
     pub(crate) status_toast: Option<String>,
     last_played_track_id: Option<TrackId>,
+    last_track_pos: Option<(PathBuf, Duration, Duration)>,
+    last_state: PlaybackState,
     pub(crate) focus_search_next_frame: bool,
 }
 
@@ -132,12 +149,20 @@ impl VelvetAmpApp {
             window,
             cover_cache: CoverArtCache::default(),
             lyrics_cache: LyricsCache::default(),
+            waveform_cache: WaveformCache::default(),
             media_controls: OsMediaControls::new(cc),
+            tray: OsTray::new(),
+            window_visible: true,
+            rg_scan_rx: None,
             playlist_cache: PlaylistFilterCache::default(),
             active_tab,
             active_scan: None,
             search_query: String::new(),
             new_playlist_name: String::new(),
+            bookmark_label: String::new(),
+            radio_name: String::new(),
+            radio_url: String::new(),
+            radio_genre: String::new(),
             favorites_only: false,
             seeking_secs: None,
             theme_id,
@@ -152,6 +177,8 @@ impl VelvetAmpApp {
             editing_tags: None,
             status_toast: None,
             last_played_track_id: None,
+            last_track_pos: None,
+            last_state: PlaybackState::Stopped,
             focus_search_next_frame: false,
         };
 
@@ -661,8 +688,67 @@ impl eframe::App for VelvetAmpApp {
         for cmd in self.media_controls.poll_commands() {
             let _ = self.controller.execute(cmd);
         }
+        for action in self.tray.poll_actions() {
+            match action {
+                TrayAction::TogglePlayPause => {
+                    let _ = self.controller.execute(PlayerCommand::TogglePlayPause);
+                }
+                TrayAction::Next => {
+                    let _ = self.controller.execute(PlayerCommand::Next);
+                }
+                TrayAction::Previous => {
+                    let _ = self.controller.execute(PlayerCommand::Previous);
+                }
+                TrayAction::ToggleWindow => {
+                    self.window_visible = !self.window_visible;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(self.window_visible));
+                    if self.window_visible {
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                }
+                TrayAction::Quit => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
         self.controller.tick();
         self.poll_active_scan();
+        if let Some(rx) = &self.rg_scan_rx
+            && let Ok((path, result)) = rx.try_recv()
+        {
+            self.rg_scan_rx = None;
+            match result {
+                Ok(gain_db) => {
+                    for i in 0..self.controller.playlist().len() {
+                        if let Some(t) = self.controller.playlist_mut().get_mut(i)
+                            && t.path == path
+                        {
+                            t.metadata.replaygain_track_db = Some(gain_db);
+                            let cloned = t.clone();
+                            self.library_ui.library.upsert_track(&cloned);
+                        }
+                    }
+                    if let Some(cur) = self
+                        .controller
+                        .playlist()
+                        .current_track()
+                        .filter(|t| t.path == path)
+                    {
+                        let album_rg = cur.metadata.replaygain_album_db;
+                        self.controller
+                            .backend_mut()
+                            .set_track_replaygain(Some(gain_db), album_rg);
+                    }
+                    self.save_library_async();
+                    self.status_toast = Some(format!(
+                        "ReplayGain scanned & saved: {gain_db:+.2} dB"
+                    ));
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("ReplayGain scan failed: {e}"));
+                }
+            }
+        }
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
@@ -673,6 +759,7 @@ impl eframe::App for VelvetAmpApp {
             .map(|t| (t.id, t.path.as_path()));
         self.cover_cache.sync_for_track(ctx, current_track_ref);
         self.lyrics_cache.sync_for_track(current_track_ref);
+        self.waveform_cache.sync_for_track(current_track_ref);
 
         let snap = self.controller.snapshot();
         self.window
@@ -682,6 +769,41 @@ impl eframe::App for VelvetAmpApp {
             snap.state,
             snap.position,
         );
+
+        // Auto-save podcast/audiobook resume position for tracks >= 5 minutes when pausing or switching tracks.
+        let cur_path = self
+            .controller
+            .playlist()
+            .current_track()
+            .map(|t| t.path.clone());
+        let switched_track = self
+            .last_track_pos
+            .as_ref()
+            .is_some_and(|(p, _, _)| cur_path.as_ref() != Some(p));
+        let just_paused =
+            self.last_state == PlaybackState::Playing && snap.state != PlaybackState::Playing;
+        if (switched_track || just_paused)
+            && let Some((prev_path, prev_pos, prev_dur)) = self.last_track_pos.as_ref()
+            && prev_dur.as_secs() >= 300
+        {
+            let save_pos = if prev_pos.as_secs() >= 5
+                && *prev_pos + Duration::from_secs(15) < *prev_dur
+            {
+                Some(*prev_pos)
+            } else {
+                None
+            };
+            self.library_ui
+                .library
+                .set_resume_position(prev_path, save_pos);
+            self.save_library_async();
+        }
+        self.last_state = snap.state;
+        if let (Some(path), Some(dur)) = (cur_path, snap.duration) {
+            self.last_track_pos = Some((path, snap.position, dur));
+        } else {
+            self.last_track_pos = None;
+        }
 
         if snap.state == PlaybackState::Playing
             && let Some(track) = self.controller.playlist().current_track()
@@ -697,8 +819,12 @@ impl eframe::App for VelvetAmpApp {
         if snap.state == PlaybackState::Playing
             || snap.sleep_remaining.is_some()
             || self.active_scan.is_some()
+            || self.rg_scan_rx.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            // Keep polling system tray menu events even while idle/hidden.
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         egui::CentralPanel::default()
@@ -863,14 +989,15 @@ impl eframe::App for VelvetAmpApp {
 
         if let Some(idx) = self.inspector_track_idx {
             let mut open = true;
-            let saved_edit = render_track_inspector_modal(
+            let action = render_track_inspector_modal(
                 ctx,
                 self.controller.playlist().get(idx),
                 &mut open,
                 &mut self.editing_tags,
+                self.rg_scan_rx.is_some(),
                 palette,
             );
-            if let Some(edit) = saved_edit
+            if let Some(edit) = action.saved_edit
                 && let Some(track) = self.controller.playlist_mut().get_mut(idx)
             {
                 let path = track.path.clone();
@@ -886,6 +1013,17 @@ impl eframe::App for VelvetAmpApp {
                         self.status_toast = Some(format!("Tag save failed: {e}"));
                     }
                 }
+            }
+            if action.scan_replaygain
+                && self.rg_scan_rx.is_none()
+                && let Some(path) = self.controller.playlist().get(idx).map(|t| t.path.clone())
+            {
+                let (tx, rx) = mpsc::channel();
+                self.rg_scan_rx = Some(rx);
+                thread::spawn(move || {
+                    let res = scan_and_write_replaygain(&path);
+                    let _ = tx.send((path, res));
+                });
             }
             if !open {
                 self.inspector_track_idx = None;

@@ -5,7 +5,8 @@ use eframe::egui::{
     self, Align, Button, Color32, Layout, RichText, ScrollArea, Sense, TextEdit, vec2,
 };
 use velvetamp_core::{
-    LibraryGroup, LibraryTrack, LibraryView, MusicLibrary, Track, format_duration,
+    LibraryGroup, LibraryTrack, LibraryView, MusicLibrary, PlayerCommand, RadioStation, Track,
+    format_duration,
 };
 
 use crate::app::VelvetAmpApp;
@@ -40,6 +41,7 @@ pub enum CachedLibraryScreen {
         albums: Vec<LibraryGroup>,
     },
     SavedPlaylists(Vec<LibraryGroup>),
+    RadioStations,
     TrackIndices(Vec<usize>),
 }
 
@@ -96,6 +98,7 @@ impl LibraryScreenCache {
                 LibraryView::Playlists => {
                     CachedLibraryScreen::SavedPlaylists(library.saved_playlist_groups(query))
                 }
+                LibraryView::Radio => CachedLibraryScreen::RadioStations,
                 LibraryView::AllTracks
                 | LibraryView::Favorites
                 | LibraryView::MostPlayed
@@ -130,6 +133,7 @@ impl LibraryScreenCache {
             CachedLibraryScreen::SavedPlaylists(playlists) => {
                 playlists.iter().map(|g| g.key.clone()).collect()
             }
+            CachedLibraryScreen::RadioStations => Vec::new(),
             CachedLibraryScreen::TrackIndices(indices) => indices
                 .iter()
                 .filter_map(|&i| library.tracks.get(i))
@@ -186,6 +190,7 @@ impl LibraryScreenCache {
                 }
                 out
             }
+            CachedLibraryScreen::RadioStations => Vec::new(),
             CachedLibraryScreen::TrackIndices(indices) => indices
                 .iter()
                 .filter_map(|&i| library.tracks.get(i))
@@ -376,6 +381,11 @@ impl VelvetAmpApp {
                 }
             });
             ui.add_space(6.0);
+        }
+
+        if self.library_ui.view == LibraryView::Radio {
+            self.render_radio_panel(ui, p);
+            return;
         }
 
         card_frame(p, 10).show(ui, |ui| {
@@ -790,6 +800,7 @@ impl VelvetAmpApp {
                                 }
                             });
                     }
+                    CachedLibraryScreen::RadioStations => {}
                     CachedLibraryScreen::TrackIndices(indices) => {
                         render_virtualized_tracks(
                             ui,
@@ -835,6 +846,191 @@ impl VelvetAmpApp {
             {
                 self.save_library_async();
                 self.status_toast = Some(format!("Deleted saved playlist \"{name}\"."));
+            }
+        });
+    }
+
+    fn render_radio_panel(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.radio_name)
+                    .hint_text("Station name...")
+                    .desired_width(140.0),
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.radio_url)
+                    .hint_text("https://stream-url/...")
+                    .desired_width(240.0),
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.radio_genre)
+                    .hint_text("Genre (optional)")
+                    .desired_width(110.0),
+            );
+            let can_add =
+                !self.radio_name.trim().is_empty() && !self.radio_url.trim().is_empty();
+            if ui
+                .add_enabled(can_add, Button::new("+ Add Station"))
+                .clicked()
+            {
+                let name = self.radio_name.trim().to_string();
+                let url = self.radio_url.trim().to_string();
+                let genre = {
+                    let g = self.radio_genre.trim();
+                    if g.is_empty() {
+                        None
+                    } else {
+                        Some(g.to_string())
+                    }
+                };
+                self.library_ui
+                    .library
+                    .add_radio_station(name, url, genre);
+                self.save_library_async();
+                self.radio_name.clear();
+                self.radio_url.clear();
+                self.radio_genre.clear();
+            }
+            if ui
+                .button("+ Load Starter Radio")
+                .on_hover_text("Add curated free SomaFM Icecast MP3 stations")
+                .clicked()
+            {
+                for (name, url, genre) in [
+                    (
+                        "SomaFM: Groove Salad",
+                        "https://ice1.somafm.com/groovesalad-128-mp3",
+                        "Ambient / Downtempo",
+                    ),
+                    (
+                        "SomaFM: Drone Zone",
+                        "https://ice1.somafm.com/dronezone-128-mp3",
+                        "Ambient Space",
+                    ),
+                    (
+                        "SomaFM: Space Station",
+                        "https://ice1.somafm.com/spacestation-128-mp3",
+                        "Spaced-Out Electronica",
+                    ),
+                ] {
+                    self.library_ui.library.add_radio_station(
+                        name,
+                        url,
+                        Some(genre.to_string()),
+                    );
+                }
+                self.save_library_async();
+                self.status_toast = Some("Added SomaFM starter radio stations.".to_string());
+            }
+        });
+
+        ui.add_space(6.0);
+
+        card_frame(p, 10).show(ui, |ui| {
+            let query = self.library_ui.search_query.trim().to_lowercase();
+            let stations: Vec<RadioStation> = self
+                .library_ui
+                .library
+                .radio_stations
+                .iter()
+                .filter(|s| {
+                    query.is_empty()
+                        || s.name.to_lowercase().contains(&query)
+                        || s.url.to_lowercase().contains(&query)
+                        || s.genre
+                            .as_deref()
+                            .is_some_and(|g| g.to_lowercase().contains(&query))
+                })
+                .cloned()
+                .collect();
+
+            if stations.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "No Internet Radio stations saved yet.\nAdd any HTTP/HTTPS MP3/OGG/AAC stream URL above or click \"+ Load Starter Radio\".",
+                        )
+                        .color(p.text_muted)
+                        .size(13.0),
+                    );
+                });
+                return;
+            }
+
+            let mut tune_in: Option<(String, String)> = None;
+            let mut remove_url: Option<String> = None;
+
+            ScrollArea::vertical()
+                .id_salt("velvetamp_radio_stations")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (i, st) in stations.iter().enumerate() {
+                        list_row_frame(false, i, 10, 6, p).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("📻  {}", st.name))
+                                            .strong()
+                                            .size(13.5)
+                                            .color(p.text_primary),
+                                    );
+                                    let sub = match st.genre.as_deref() {
+                                        Some(g) if !g.is_empty() => format!("{g}  •  {}", st.url),
+                                        _ => st.url.clone(),
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(sub).size(11.0).color(p.text_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button("✕")
+                                        .on_hover_text("Remove station")
+                                        .clicked()
+                                    {
+                                        remove_url = Some(st.url.clone());
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("▶ Tune In")
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(p.accent_primary)
+                                            .min_size(vec2(74.0, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        tune_in = Some((st.name.clone(), st.url.clone()));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+
+            if let Some((name, url)) = tune_in {
+                match self
+                    .controller
+                    .execute(PlayerCommand::PlayStream { name: name.clone(), url })
+                {
+                    Ok(()) => {
+                        self.status_toast = Some(format!("Tuned in to {name}."));
+                    }
+                    Err(e) => {
+                        self.status_toast = Some(format!("Stream error: {e}"));
+                    }
+                }
+            }
+            if let Some(url) = remove_url
+                && self.library_ui.library.remove_radio_station(&url)
+            {
+                self.save_library_async();
             }
         });
     }

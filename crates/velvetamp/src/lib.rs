@@ -5,6 +5,7 @@ pub mod app;
 pub mod media_controls;
 pub mod scanner;
 pub mod theme;
+pub mod tray;
 pub mod ui;
 pub mod visualizer;
 pub mod window;

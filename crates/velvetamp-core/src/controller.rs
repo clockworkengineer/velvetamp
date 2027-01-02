@@ -23,6 +23,7 @@ pub struct PlayerController<B: AudioBackend> {
     ab_loop: AbLoop,
     sleep_timer: Option<SleepTimer>,
     loaded_index: Option<usize>,
+    active_stream_name: Option<String>,
     last_error: Option<String>,
 }
 
@@ -42,6 +43,7 @@ impl<B: AudioBackend> PlayerController<B> {
             ab_loop: AbLoop::default(),
             sleep_timer: None,
             loaded_index: None,
+            active_stream_name: None,
             last_error: None,
         }
     }
@@ -322,6 +324,18 @@ impl<B: AudioBackend> PlayerController<B> {
                 self.playlist.clear_queue();
                 Ok(())
             }
+            PlayerCommand::PlayStream { name, url } => {
+                self.backend.load_url(&url)?;
+                self.ab_loop.clear();
+                self.apply_effective_volume();
+                self.backend.set_track_replaygain(None, None);
+                self.backend.set_dsp(self.dsp);
+                self.backend.play()?;
+                self.loaded_index = None;
+                self.active_stream_name = Some(name);
+                self.state = PlaybackState::Playing;
+                Ok(())
+            }
         }
     }
 
@@ -397,7 +411,12 @@ impl<B: AudioBackend> PlayerController<B> {
         };
         PlayerSnapshot {
             state: self.state,
-            current_index: self.playlist.current_index(),
+            current_index: if self.active_stream_name.is_some() {
+                None
+            } else {
+                self.playlist.current_index()
+            },
+            active_stream_name: self.active_stream_name.clone(),
             position: self.backend.position(),
             duration,
             volume: self.volume,
@@ -435,6 +454,7 @@ impl<B: AudioBackend> PlayerController<B> {
         self.backend.set_dsp(self.dsp);
         self.backend.play()?;
         self.loaded_index = Some(index);
+        self.active_stream_name = None;
         self.state = PlaybackState::Playing;
         Ok(())
     }
@@ -468,6 +488,7 @@ impl<B: AudioBackend> PlayerController<B> {
     fn stop(&mut self) -> CoreResult<()> {
         self.backend.stop()?;
         self.state = PlaybackState::Stopped;
+        self.active_stream_name = None;
         self.ab_loop.clear();
         Ok(())
     }

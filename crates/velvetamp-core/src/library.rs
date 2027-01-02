@@ -8,6 +8,28 @@ use crate::error::CoreResult;
 use crate::storage::{config_file_path, load_json, save_json_atomic};
 use crate::track::{AudioFormat, Track, TrackMetadata};
 
+/// A named timestamp bookmark inside a long track (podcast / audiobook).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackBookmark {
+    pub position_ms: u64,
+    pub label: String,
+}
+
+impl TrackBookmark {
+    pub fn position(&self) -> Duration {
+        Duration::from_millis(self.position_ms)
+    }
+}
+
+/// A saved Internet Radio / Icecast / SHOUTcast stream station.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadioStation {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub genre: Option<String>,
+}
+
 /// How the persistent Music Library is organized in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LibraryView {
@@ -18,6 +40,7 @@ pub enum LibraryView {
     ByGenre,
     ByYear,
     Playlists,
+    Radio,
     Favorites,
     MostPlayed,
     RecentlyPlayed,
@@ -33,6 +56,7 @@ impl LibraryView {
         Self::ByGenre,
         Self::ByYear,
         Self::Playlists,
+        Self::Radio,
         Self::Favorites,
         Self::MostPlayed,
         Self::RecentlyPlayed,
@@ -48,6 +72,7 @@ impl LibraryView {
             Self::ByGenre => "Genres",
             Self::ByYear => "Years",
             Self::Playlists => "Playlists",
+            Self::Radio => "Radio",
             Self::Favorites => "Favorites",
             Self::MostPlayed => "Top Played",
             Self::RecentlyPlayed => "Recent Plays",
@@ -95,6 +120,10 @@ pub struct LibraryTrack {
     pub date_added_secs: u64,
     #[serde(default)]
     pub last_played_secs: Option<u64>,
+    #[serde(default)]
+    pub resume_position_ms: Option<u64>,
+    #[serde(default)]
+    pub bookmarks: Vec<TrackBookmark>,
 }
 
 impl LibraryTrack {
@@ -106,6 +135,8 @@ impl LibraryTrack {
             play_count: 0,
             date_added_secs: now_unix_secs(),
             last_played_secs: None,
+            resume_position_ms: None,
+            bookmarks: Vec::new(),
         }
     }
 
@@ -164,6 +195,8 @@ pub struct MusicLibrary {
     pub tracks: Vec<LibraryTrack>,
     #[serde(default)]
     pub saved_playlists: Vec<SavedPlaylist>,
+    #[serde(default)]
+    pub radio_stations: Vec<RadioStation>,
     #[serde(skip)]
     path_index: HashMap<PathBuf, usize>,
     #[serde(skip)]
@@ -175,6 +208,7 @@ impl PartialEq for MusicLibrary {
         self.watched_folders == other.watched_folders
             && self.tracks == other.tracks
             && self.saved_playlists == other.saved_playlists
+            && self.radio_stations == other.radio_stations
     }
 }
 
@@ -352,6 +386,92 @@ impl MusicLibrary {
 
     pub fn is_favorite(&self, path: &Path) -> bool {
         self.get_by_path(path).is_some_and(|t| t.favorite)
+    }
+
+    /// Saves or clears a resume playback position for a track (e.g. podcasts/audiobooks).
+    pub fn set_resume_position(&mut self, path: &Path, pos: Option<Duration>) {
+        self.ensure_index();
+        if let Some(&idx) = self.path_index.get(path)
+            && let Some(entry) = self.tracks.get_mut(idx)
+        {
+            entry.resume_position_ms = pos.map(|d| d.as_millis() as u64);
+            self.bump_version();
+        }
+    }
+
+    pub fn resume_position(&self, path: &Path) -> Option<Duration> {
+        self.get_by_path(path)
+            .and_then(|t| t.resume_position_ms)
+            .map(Duration::from_millis)
+    }
+
+    /// Adds a named timestamp bookmark to a track, kept sorted by position.
+    pub fn add_bookmark(&mut self, path: &Path, position: Duration, label: impl Into<String>) -> bool {
+        self.ensure_index();
+        let Some(&idx) = self.path_index.get(path) else {
+            return false;
+        };
+        let Some(entry) = self.tracks.get_mut(idx) else {
+            return false;
+        };
+        let label = label.into().trim().to_string();
+        let final_label = if label.is_empty() {
+            format!("Bookmark {}", entry.bookmarks.len() + 1)
+        } else {
+            label
+        };
+        entry.bookmarks.push(TrackBookmark {
+            position_ms: position.as_millis() as u64,
+            label: final_label,
+        });
+        entry.bookmarks.sort_by_key(|b| b.position_ms);
+        self.bump_version();
+        true
+    }
+
+    pub fn remove_bookmark(&mut self, path: &Path, bookmark_idx: usize) -> bool {
+        self.ensure_index();
+        if let Some(&idx) = self.path_index.get(path)
+            && let Some(entry) = self.tracks.get_mut(idx)
+            && bookmark_idx < entry.bookmarks.len()
+        {
+            entry.bookmarks.remove(bookmark_idx);
+            self.bump_version();
+            return true;
+        }
+        false
+    }
+
+    pub fn bookmarks_for(&self, path: &Path) -> &[TrackBookmark] {
+        self.get_by_path(path)
+            .map(|t| t.bookmarks.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Adds or updates a saved Internet Radio station by URL.
+    pub fn add_radio_station(&mut self, name: impl Into<String>, url: impl Into<String>, genre: Option<String>) {
+        let name = name.into().trim().to_string();
+        let url = url.into().trim().to_string();
+        if name.is_empty() || url.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.radio_stations.iter_mut().find(|s| s.url == url) {
+            existing.name = name;
+            existing.genre = genre;
+        } else {
+            self.radio_stations.push(RadioStation { name, url, genre });
+        }
+        self.bump_version();
+    }
+
+    pub fn remove_radio_station(&mut self, url: &str) -> bool {
+        let before = self.radio_stations.len();
+        self.radio_stations.retain(|s| s.url != url);
+        let removed = self.radio_stations.len() < before;
+        if removed {
+            self.bump_version();
+        }
+        removed
     }
 
     /// Creates or overwrites a named saved playlist in the library.
@@ -650,7 +770,10 @@ impl MusicLibrary {
                 | LibraryView::ByAlbum
                 | LibraryView::ByGenre
                 | LibraryView::ByYear => group_key.is_none_or(|g| matches_group(t, view, g)),
-                LibraryView::AllTracks | LibraryView::RecentlyAdded | LibraryView::Playlists => {
+                LibraryView::AllTracks
+                | LibraryView::RecentlyAdded
+                | LibraryView::Playlists
+                | LibraryView::Radio => {
                     true
                 }
             })
@@ -680,7 +803,8 @@ impl MusicLibrary {
                 LibraryView::AllTracks
                 | LibraryView::Favorites
                 | LibraryView::NeverPlayed
-                | LibraryView::Playlists => a
+                | LibraryView::Playlists
+                | LibraryView::Radio => a
                     .metadata
                     .cmp_artist_album_track_title(&a.path, &b.metadata, &b.path),
             }

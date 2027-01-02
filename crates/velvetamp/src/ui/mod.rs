@@ -5,6 +5,7 @@ pub mod library;
 pub mod lyrics;
 pub mod modals;
 pub mod playlist;
+pub mod waveform;
 
 use std::time::Duration;
 

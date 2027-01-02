@@ -26,7 +26,10 @@ pub use dsp::{
     ReplayGainMode,
 };
 pub use error::{CoreError, CoreResult};
-pub use library::{LibraryGroup, LibraryTrack, LibraryView, MusicLibrary, SavedPlaylist};
+pub use library::{
+    LibraryGroup, LibraryTrack, LibraryView, MusicLibrary, RadioStation, SavedPlaylist,
+    TrackBookmark,
+};
 pub use lyrics::{LyricLine, Lyrics, parse_lyrics};
 pub use m3u::{export_m3u_string, is_m3u_path, load_m3u_file, parse_m3u_str, save_m3u_file};
 pub use playlist::{Playlist, PlaylistSortKey, RepeatMode, remap_moved_index};
@@ -48,6 +51,7 @@ mod tests {
     #[derive(Default)]
     struct MockBackend {
         loaded_path: Option<PathBuf>,
+        loaded_url: Option<String>,
         playing: bool,
         position: Duration,
         volume: f32,
@@ -60,10 +64,20 @@ mod tests {
     impl AudioTransport for MockBackend {
         fn load(&mut self, path: &Path) -> CoreResult<Option<Duration>> {
             self.loaded_path = Some(path.to_path_buf());
+            self.loaded_url = None;
             self.position = Duration::ZERO;
             self.finished = false;
             self.playing = false;
             Ok(self.default_duration)
+        }
+
+        fn load_url(&mut self, url: &str) -> CoreResult<()> {
+            self.loaded_path = None;
+            self.loaded_url = Some(url.to_string());
+            self.position = Duration::ZERO;
+            self.finished = false;
+            self.playing = false;
+            Ok(())
         }
 
         fn play(&mut self) -> CoreResult<()> {
@@ -538,5 +552,70 @@ mod tests {
 
         assert!(lib.delete_named_playlist("Chill Mix"));
         assert!(lib.saved_playlists.is_empty());
+    }
+
+    #[test]
+    fn bookmarks_resume_position_and_radio_stations_persist() {
+        let mut lib = MusicLibrary::new();
+        let track = make_track("Podcast Episode 1", 3600);
+        lib.upsert_track(&track);
+
+        // Bookmarks sorted by timestamp
+        lib.add_bookmark(&track.path, Duration::from_secs(600), "Chapter 2");
+        lib.add_bookmark(&track.path, Duration::from_secs(30), "Intro");
+        let bms = lib.bookmarks_for(&track.path);
+        assert_eq!(bms.len(), 2);
+        assert_eq!(bms[0].label, "Intro");
+        assert_eq!(bms[1].label, "Chapter 2");
+
+        // Resume position
+        lib.set_resume_position(&track.path, Some(Duration::from_secs(1234)));
+        assert_eq!(
+            lib.resume_position(&track.path),
+            Some(Duration::from_secs(1234))
+        );
+
+        // Radio stations CRUD
+        lib.add_radio_station(
+            "Groove Salad",
+            "https://ice1.somafm.com/groovesalad-128-mp3",
+            Some("Ambient".into()),
+        );
+        assert_eq!(lib.radio_stations.len(), 1);
+
+        // JSON round-trip
+        let json = serde_json::to_string(&lib).unwrap();
+        let restored: MusicLibrary = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.bookmarks_for(&track.path).len(), 2);
+        assert_eq!(
+            restored.resume_position(&track.path),
+            Some(Duration::from_secs(1234))
+        );
+        assert_eq!(restored.radio_stations.len(), 1);
+
+        assert!(lib.remove_bookmark(&track.path, 0));
+        assert_eq!(lib.bookmarks_for(&track.path).len(), 1);
+        assert!(lib.remove_radio_station("https://ice1.somafm.com/groovesalad-128-mp3"));
+        assert!(lib.radio_stations.is_empty());
+    }
+
+    #[test]
+    fn controller_plays_internet_radio_stream() {
+        let mut ctrl = PlayerController::new(MockBackend::default());
+        ctrl.execute(PlayerCommand::PlayStream {
+            name: "Groove Salad".into(),
+            url: "https://ice1.somafm.com/groovesalad-128-mp3".into(),
+        })
+        .unwrap();
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.state, PlaybackState::Playing);
+        assert_eq!(snap.active_stream_name.as_deref(), Some("Groove Salad"));
+        assert_eq!(
+            ctrl.backend().loaded_url.as_deref(),
+            Some("https://ice1.somafm.com/groovesalad-128-mp3")
+        );
+
+        ctrl.execute(PlayerCommand::Stop).unwrap();
+        assert_eq!(ctrl.snapshot().active_stream_name, None);
     }
 }

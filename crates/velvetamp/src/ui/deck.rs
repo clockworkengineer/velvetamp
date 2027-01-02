@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Layout, Rect, RichText, Sense, Slider, Stroke,
-    pos2, vec2,
+    TextEdit, pos2, vec2,
 };
 use velvetamp_core::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, format_duration};
 
 use crate::app::VelvetAmpApp;
 use crate::theme::{THEME_SPECS, ThemePalette};
+use crate::ui::waveform::draw_waveform_scrubber;
 use crate::ui::{badge, card_frame, channel_label, draw_cover_art, toggle_fill};
 use crate::visualizer::draw_visualizer;
 
@@ -28,7 +29,9 @@ impl VelvetAmpApp {
                             .color(p.accent_secondary),
                     );
 
-                    if let Some(track) = self.controller.playlist().current_track() {
+                    if snap.active_stream_name.is_some() {
+                        badge(ui, "LIVE RADIO", Color32::from_rgb(200, 45, 65));
+                    } else if let Some(track) = self.controller.playlist().current_track() {
                         badge(ui, track.format.label(), p.accent_primary);
                         if let Some(br) = track.metadata.bitrate_kbps {
                             badge(ui, &format!("{br} kbps"), p.bg_elevated);
@@ -72,6 +75,134 @@ impl VelvetAmpApp {
                             .clicked()
                         {
                             self.window.toggle_compact();
+                        }
+
+                        // Bookmarks & Resume menu button (for podcasts / audiobooks / long mixes)
+                        if snap.active_stream_name.is_none()
+                            && let Some(track_path) = self
+                                .controller
+                                .playlist()
+                                .current_track()
+                                .map(|t| t.path.clone())
+                        {
+                            let bm_count = self.library_ui.library.bookmarks_for(&track_path).len();
+                            let bm_label = if bm_count > 0 {
+                                format!("🔖 {bm_count}")
+                            } else {
+                                "🔖".to_string()
+                            };
+                            ui.menu_button(
+                                RichText::new(bm_label).color(if bm_count > 0 {
+                                    p.accent_secondary
+                                } else {
+                                    p.text_primary
+                                }),
+                                |ui| {
+                                    ui.label(RichText::new("Bookmarks & Resume").strong());
+                                    ui.separator();
+                                    if let Some(resume_pos) =
+                                        self.library_ui.library.resume_position(&track_path)
+                                    {
+                                        if ui
+                                            .button(format!(
+                                                "▶ Resume at {}",
+                                                format_duration(resume_pos)
+                                            ))
+                                            .clicked()
+                                        {
+                                            let _ = self
+                                                .controller
+                                                .execute(PlayerCommand::Seek(resume_pos));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                    }
+
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            TextEdit::singleline(&mut self.bookmark_label)
+                                                .hint_text("Bookmark label...")
+                                                .desired_width(130.0),
+                                        );
+                                        if ui
+                                            .button(format!(
+                                                "+ {}",
+                                                format_duration(snap.position)
+                                            ))
+                                            .clicked()
+                                        {
+                                            let label = if self.bookmark_label.trim().is_empty() {
+                                                format!(
+                                                    "Bookmark @ {}",
+                                                    format_duration(snap.position)
+                                                )
+                                            } else {
+                                                self.bookmark_label.trim().to_string()
+                                            };
+                                            if let Some(t) =
+                                                self.controller.playlist().current_track()
+                                            {
+                                                self.library_ui.library.upsert_track(t);
+                                            }
+                                            self.library_ui.library.add_bookmark(
+                                                &track_path,
+                                                snap.position,
+                                                label,
+                                            );
+                                            self.save_library_async();
+                                            self.bookmark_label.clear();
+                                        }
+                                    });
+
+                                    let bookmarks: Vec<(usize, String, Duration)> = self
+                                        .library_ui
+                                        .library
+                                        .bookmarks_for(&track_path)
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, b)| {
+                                            (i, b.label.clone(), Duration::from_millis(b.position_ms))
+                                        })
+                                        .collect();
+
+                                    if bookmarks.is_empty() {
+                                        ui.label(
+                                            RichText::new("No bookmarks saved for this track.")
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                        );
+                                    } else {
+                                        ui.separator();
+                                        let mut remove_idx = None;
+                                        for (idx, label, pos) in bookmarks {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .button(format!(
+                                                        "{}  {}",
+                                                        format_duration(pos),
+                                                        label
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    let _ = self
+                                                        .controller
+                                                        .execute(PlayerCommand::Seek(pos));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.small_button("✕").clicked() {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            });
+                                        }
+                                        if let Some(idx) = remove_idx {
+                                            self.library_ui
+                                                .library
+                                                .remove_bookmark(&track_path, idx);
+                                            self.save_library_async();
+                                        }
+                                    }
+                                },
+                            );
                         }
 
                         // Sleep timer menu button
@@ -186,7 +317,23 @@ impl VelvetAmpApp {
                         ui.add_space(10.0);
 
                         ui.vertical(|ui| {
-                            if let Some(track) = self.controller.playlist().current_track() {
+                            if let Some(stream_name) = &snap.active_stream_name {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("📻  {stream_name}"))
+                                            .strong()
+                                            .size(18.0)
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Internet Radio  •  Live Audio Stream")
+                                        .size(12.5)
+                                        .color(p.accent_secondary),
+                                );
+                            } else if let Some(track) = self.controller.playlist().current_track() {
                                 let title_resp = ui.add(
                                     egui::Label::new(
                                         RichText::new(track.display_title())
@@ -284,7 +431,7 @@ impl VelvetAmpApp {
 
                 ui.add_space(8.0);
 
-                // Seek scrubber with A-B loop overlay
+                // Seek scrubber: interactive SoundCloud-style waveform when ready, standard slider otherwise
                 let total_secs = snap
                     .duration
                     .map(|d| d.as_secs_f64())
@@ -295,63 +442,77 @@ impl VelvetAmpApp {
                     .unwrap_or(snap.position.as_secs_f64())
                     .clamp(0.0, total_secs.max(1.0));
 
-                let slider_rect = ui
-                    .scope(|ui| {
-                        ui.spacing_mut().slider_width = ui.available_width();
-                        let slider = Slider::new(&mut pos_secs, 0.0..=total_secs.max(1.0))
-                            .show_value(false)
-                            .trailing_fill(true);
-                        let resp = ui.add_enabled(total_secs > 0.0, slider);
-                        if resp.dragged() {
-                            self.seeking_secs = Some(pos_secs);
-                        }
-                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                            self.seeking_secs = None;
-                            let _ = self
-                                .controller
-                                .execute(PlayerCommand::Seek(Duration::from_secs_f64(pos_secs)));
-                        }
-                        resp.rect
-                    })
-                    .inner;
-
-                if total_secs > 0.0
-                    && let Some(a) = snap.ab_loop.point_a
+                if snap.active_stream_name.is_none()
+                    && total_secs > 0.0
+                    && let Some(peaks) = self.waveform_cache.peaks()
                 {
-                    let painter = ui.painter();
-                    let frac_a = (a.as_secs_f64() / total_secs).clamp(0.0, 1.0) as f32;
-                    let x_a = slider_rect.left() + slider_rect.width() * frac_a;
-                    painter.line_segment(
-                        [
-                            pos2(x_a, slider_rect.top()),
-                            pos2(x_a, slider_rect.bottom()),
-                        ],
-                        Stroke::new(2.0_f32, p.accent_secondary),
-                    );
-                    if let Some(b) = snap.ab_loop.point_b {
-                        let frac_b = (b.as_secs_f64() / total_secs).clamp(0.0, 1.0) as f32;
-                        let x_b = slider_rect.left() + slider_rect.width() * frac_b;
-                        let range_rect = Rect::from_min_max(
-                            pos2(x_a, slider_rect.top() + 3.0),
-                            pos2(x_b, slider_rect.bottom() - 3.0),
-                        );
-                        painter.rect_filled(
-                            range_rect,
-                            CornerRadius::same(2),
-                            Color32::from_rgba_unmultiplied(
-                                p.accent_secondary.r(),
-                                p.accent_secondary.g(),
-                                p.accent_secondary.b(),
-                                55,
-                            ),
-                        );
+                    if let Some(seek_to) =
+                        draw_waveform_scrubber(ui, peaks, pos_secs, total_secs, snap.ab_loop, p)
+                    {
+                        self.seeking_secs = None;
+                        let _ = self
+                            .controller
+                            .execute(PlayerCommand::Seek(Duration::from_secs_f64(seek_to)));
+                    }
+                } else {
+                    let slider_rect = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().slider_width = ui.available_width();
+                            let slider = Slider::new(&mut pos_secs, 0.0..=total_secs.max(1.0))
+                                .show_value(false)
+                                .trailing_fill(true);
+                            let resp = ui.add_enabled(total_secs > 0.0, slider);
+                            if resp.dragged() {
+                                self.seeking_secs = Some(pos_secs);
+                            }
+                            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                self.seeking_secs = None;
+                                let _ = self.controller.execute(PlayerCommand::Seek(
+                                    Duration::from_secs_f64(pos_secs),
+                                ));
+                            }
+                            resp.rect
+                        })
+                        .inner;
+
+                    if total_secs > 0.0
+                        && let Some(a) = snap.ab_loop.point_a
+                    {
+                        let painter = ui.painter();
+                        let frac_a = (a.as_secs_f64() / total_secs).clamp(0.0, 1.0) as f32;
+                        let x_a = slider_rect.left() + slider_rect.width() * frac_a;
                         painter.line_segment(
                             [
-                                pos2(x_b, slider_rect.top()),
-                                pos2(x_b, slider_rect.bottom()),
+                                pos2(x_a, slider_rect.top()),
+                                pos2(x_a, slider_rect.bottom()),
                             ],
                             Stroke::new(2.0_f32, p.accent_secondary),
                         );
+                        if let Some(b) = snap.ab_loop.point_b {
+                            let frac_b = (b.as_secs_f64() / total_secs).clamp(0.0, 1.0) as f32;
+                            let x_b = slider_rect.left() + slider_rect.width() * frac_b;
+                            let range_rect = Rect::from_min_max(
+                                pos2(x_a, slider_rect.top() + 3.0),
+                                pos2(x_b, slider_rect.bottom() - 3.0),
+                            );
+                            painter.rect_filled(
+                                range_rect,
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(
+                                    p.accent_secondary.r(),
+                                    p.accent_secondary.g(),
+                                    p.accent_secondary.b(),
+                                    55,
+                                ),
+                            );
+                            painter.line_segment(
+                                [
+                                    pos2(x_b, slider_rect.top()),
+                                    pos2(x_b, slider_rect.bottom()),
+                                ],
+                                Stroke::new(2.0_f32, p.accent_secondary),
+                            );
+                        }
                     }
                 }
 

@@ -2,6 +2,21 @@
 
 All notable changes to VelvetAmp are documented in this file.
 
+## [0.2.0] - 2027-01-02
+
+### Added
+- **System Tray & Minimize-to-Tray**: Cross-platform OS system tray icon (`tray-icon`) with quick Play/Pause, Next, Previous, Show/Hide window, and Quit controls.
+- **SoundCloud-Style Waveform Seek Bar**: Asynchronous background PCM peak extraction (`compute_waveform_peaks`) driving an interactive click/drag amplitude waveform scrubber with A-B loop range overlay and hover timestamp preview.
+- **Internet Radio / Live Stream Player**: Stream HTTP/HTTPS MP3, AAC, and OGG live audio stations (`ureq` + `StreamReadSeek`), manage favorite stations under `Library → Radio`, and load curated SomaFM starter stations.
+- **Built-In ReplayGain Loudness Scanner**: One-click `📊 Scan ReplayGain` in Track Info that computes ITU-R BS.1770 / ReplayGain 2.0 gated RMS track gain (`-18 dBFS` reference) and writes `REPLAYGAIN_TRACK_GAIN` directly to disk via `lofty`.
+- **Podcast / Audiobook Bookmarks & Auto-Resume**: Save named timestamp bookmarks (`🔖`) per track in `MusicLibrary`, click to jump, and automatically save/restore resume positions for long tracks (`≥ 5 min`).
+- **Synchronized Lyrics Panel (`Y`)**: Displays sidecar `.lrc` and embedded audio lyrics with clickable timestamp lines and active-line highlighting.
+- **Inline Audio Tag Editor**: Edit Title, Artist, Album, Genre, Year, Track #, and Comment directly in the Track Info modal and save to disk via `lofty`.
+- **OS Media Keys & Now Playing Integration**: Native Windows SMTC, macOS Now Playing, and Linux MPRIS media control support (`souvlaki`).
+- **ReplayGain, Crossfade & Gapless Playback**: Overlapping crossfade transitions, gapless queuing, and Track/Album ReplayGain normalization.
+- **Saved Custom & Smart Library Playlists**: Save/delete named playlists and browse Smart views (`Recently Added`, `Never Played`).
+- **About Dialog & Support Link**: Added About VelvetAmp dialog (`ℹ`) with version info, GitHub/crates.io links, and Buy Me a Coffee support button.
+
 ## [0.1.0] - 2027-01-01
 
 ### Added

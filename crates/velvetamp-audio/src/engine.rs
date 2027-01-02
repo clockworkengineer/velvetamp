@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -141,6 +141,44 @@ impl AudioTransport for RodioBackend {
         Ok(duration)
     }
 
+    fn load_url(&mut self, url: &str) -> CoreResult<()> {
+        let resp = ureq::get(url)
+            .timeout(Duration::from_secs(10))
+            .call()
+            .map_err(|e| CoreError::AudioBackend(format!("stream connection failed: {e}")))?;
+
+        let stream_reader = StreamReadSeek::new(resp.into_reader());
+        let decoder = Decoder::new(BufReader::with_capacity(64 * 1024, stream_reader))
+            .map_err(|e| CoreError::AudioBackend(format!("failed to decode stream {url}: {e}")))?;
+
+        if let Some(old_sink) = self.sink.take() {
+            old_sink.stop();
+        }
+        self.reset_levels();
+
+        let speed = self
+            .dsp
+            .lock()
+            .map(|g| g.settings.speed.clamp(0.5, 2.0))
+            .unwrap_or(1.0);
+
+        let handle = self.ensure_stream()?;
+        let sink = Sink::try_new(handle)
+            .map_err(|e| CoreError::AudioBackend(format!("failed to create audio sink: {e}")))?;
+        sink.set_volume(self.volume);
+        sink.set_speed(speed);
+        sink.pause();
+
+        let buffered = BufferedSource::new(decoder.convert_samples::<f32>(), PCM_BUFFER_SECS);
+        let dsp_source = DspSource::new(buffered, Arc::clone(&self.dsp));
+        let metered = MeteringSource::new(dsp_source, Arc::clone(&self.meter_tap));
+        sink.append(metered);
+
+        self.sink = Some(sink);
+        self.has_loaded = true;
+        Ok(())
+    }
+
     fn play(&mut self) -> CoreResult<()> {
         if let Some(sink) = &self.sink {
             sink.play();
@@ -218,5 +256,45 @@ impl AudioMetering for RodioBackend {
             .lock()
             .map(|mut a| a.analyze(&self.meter_tap))
             .unwrap_or_default()
+    }
+}
+
+/// Adapter wrapping a non-seekable HTTP response `Read` stream so `rodio::Decoder` / `symphonia`
+/// can decode live Icecast/SHOUTcast MP3, OGG, and AAC radio streams.
+struct StreamReadSeek {
+    inner: Mutex<Box<dyn Read + Send>>,
+    bytes_read: u64,
+}
+
+impl StreamReadSeek {
+    fn new(reader: Box<dyn Read + Send>) -> Self {
+        Self {
+            inner: Mutex::new(reader),
+            bytes_read: 0,
+        }
+    }
+}
+
+impl Read for StreamReadSeek {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("stream lock poisoned"))?;
+        let n = guard.read(buf)?;
+        self.bytes_read += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for StreamReadSeek {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Current(0) => Ok(self.bytes_read),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "live stream is not seekable",
+            )),
+        }
     }
 }

@@ -6,6 +6,8 @@ pub mod dsp;
 pub mod engine;
 pub mod metadata;
 pub mod meter;
+pub mod replaygain;
+pub mod waveform;
 
 pub use buffer::BufferedSource;
 pub use dsp::{DspSource, SharedDspState};
@@ -15,6 +17,8 @@ pub use metadata::{
     write_track_tags,
 };
 pub use meter::{MeterAnalyzer, MeteringSource, RawMeterTap};
+pub use replaygain::{compute_track_replaygain_db, scan_and_write_replaygain, write_replaygain_tag};
+pub use waveform::compute_waveform_peaks;
 
 #[cfg(test)]
 mod tests {
@@ -173,5 +177,51 @@ mod tests {
             remaining, 44_100,
             "expected 44100 remaining samples after 500ms seek, got {remaining}"
         );
+    }
+
+    #[test]
+    fn waveform_peaks_and_replaygain_analyze_wav_file() {
+        // Generate a 0.5s 440Hz stereo 16-bit PCM WAV file in temp_dir.
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let num_frames: u32 = sample_rate / 2;
+        let data_bytes: u32 = num_frames * channels as u32 * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_frames {
+            let t = i as f32 / sample_rate as f32;
+            let s = (0.5 * (2.0 * PI * 440.0 * t).sin() * i16::MAX as f32) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let tmp_path = std::env::temp_dir().join("velvetamp_test_tone.wav");
+        std::fs::write(&tmp_path, &wav).unwrap();
+
+        let peaks = crate::compute_waveform_peaks(&tmp_path, 32).expect("waveform peaks");
+        assert_eq!(peaks.len(), 32);
+        assert!(peaks.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        assert!(peaks.iter().copied().fold(0.0_f32, f32::max) > 0.8);
+
+        let gain_db = crate::compute_track_replaygain_db(&tmp_path).expect("replaygain db");
+        // 0.5 amplitude sine has RMS ~ 0.3535 (~ -9.03 dBFS); target -18 dBFS => ~ -8.97 dB
+        assert!(
+            (-11.0..=-7.0).contains(&gain_db),
+            "expected ReplayGain around -9 dB for 0.5 sine, got {gain_db}"
+        );
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

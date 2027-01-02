@@ -4,22 +4,29 @@ use velvetamp_core::{Track, TrackTagEdit, format_file_size};
 use crate::theme::ThemePalette;
 use crate::ui::info_row;
 
+/// Actions emitted by the Track Info Inspector & Inline Tag Editor modal.
+#[derive(Default)]
+pub struct TrackInspectorAction {
+    pub saved_edit: Option<TrackTagEdit>,
+    pub scan_replaygain: bool,
+}
+
 /// Track Info Inspector & Inline Tag Editor modal (ISP).
-/// Returns `Some(TrackTagEdit)` when the user clicks "Save Tags".
 pub fn render_track_inspector_modal(
     ctx: &egui::Context,
     track: Option<&Track>,
     is_open: &mut bool,
     editing_tags: &mut Option<TrackTagEdit>,
+    scanning_rg: bool,
     p: ThemePalette,
-) -> Option<TrackTagEdit> {
+) -> TrackInspectorAction {
     let Some(track) = track else {
         *is_open = false;
         *editing_tags = None;
-        return None;
+        return TrackInspectorAction::default();
     };
 
-    let mut saved_edit = None;
+    let mut action = TrackInspectorAction::default();
 
     egui::Window::new("Track Technical Info & Tag Editor")
         .open(is_open)
@@ -59,13 +66,13 @@ pub fn render_track_inspector_modal(
                         )
                         .clicked()
                     {
-                        saved_edit = Some(edit.clone());
+                        action.saved_edit = Some(edit.clone());
                     }
                     if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
                 });
-                if cancel || saved_edit.is_some() {
+                if cancel || action.saved_edit.is_some() {
                     *editing_tags = None;
                 }
             } else {
@@ -127,9 +134,25 @@ pub fn render_track_inspector_modal(
                     });
 
                 ui.add_space(10.0);
-                if ui.button("✏ Edit Tags").clicked() {
-                    *editing_tags = Some(TrackTagEdit::from_metadata(&track.metadata));
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("✏ Edit Tags").clicked() {
+                        *editing_tags = Some(TrackTagEdit::from_metadata(&track.metadata));
+                    }
+                    let rg_label = if scanning_rg {
+                        "⏳ Scanning ReplayGain..."
+                    } else {
+                        "📊 Scan ReplayGain"
+                    };
+                    if ui
+                        .add_enabled(!scanning_rg, Button::new(rg_label))
+                        .on_hover_text(
+                            "Analyze track loudness (ReplayGain 2.0 gated RMS) and write REPLAYGAIN_TRACK_GAIN tag to disk",
+                        )
+                        .clicked()
+                    {
+                        action.scan_replaygain = true;
+                    }
+                });
             }
         });
 
@@ -137,7 +160,7 @@ pub fn render_track_inspector_modal(
         *editing_tags = None;
     }
 
-    saved_edit
+    action
 }
 
 fn edit_row(ui: &mut egui::Ui, label: &str, value: &mut String, p: ThemePalette) {

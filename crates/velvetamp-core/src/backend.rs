@@ -12,6 +12,13 @@ pub trait AudioTransport {
     /// Returns the decoded duration if known.
     fn load(&mut self, path: &Path) -> CoreResult<Option<Duration>>;
 
+    /// Loads a live HTTP/HTTPS audio stream URL (e.g. Internet Radio / Icecast / SHOUTcast).
+    fn load_url(&mut self, url: &str) -> CoreResult<()> {
+        Err(crate::error::CoreError::AudioBackend(format!(
+            "URL streaming not supported by this backend: {url}"
+        )))
+    }
+
     /// Starts or resumes audio playback.
     fn play(&mut self) -> CoreResult<()>;
 
