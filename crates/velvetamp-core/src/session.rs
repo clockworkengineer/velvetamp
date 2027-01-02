@@ -30,6 +30,10 @@ pub struct SessionState {
     pub playlist_paths: Vec<PathBuf>,
     pub favorite_paths: Vec<PathBuf>,
     pub current_index: Option<usize>,
+    pub output_device: Option<String>,
+    pub global_hotkeys: bool,
+    pub discord_rpc: bool,
+    pub listenbrainz_token: String,
 }
 
 impl Default for SessionState {
@@ -53,6 +57,10 @@ impl Default for SessionState {
             playlist_paths: Vec::new(),
             favorite_paths: Vec::new(),
             current_index: None,
+            output_device: None,
+            global_hotkeys: true,
+            discord_rpc: false,
+            listenbrainz_token: String::new(),
         }
     }
 }

@@ -56,6 +56,14 @@ impl VelvetAmpApp {
                         }
 
                         if ui
+                            .add(Button::new("⚙").min_size(vec2(24.0, 24.0)))
+                            .on_hover_text("Integrations (Discord, ListenBrainz) & Global Hotkeys")
+                            .clicked()
+                        {
+                            self.show_integrations_modal = !self.show_integrations_modal;
+                        }
+
+                        if ui
                             .add(Button::new("?").min_size(vec2(24.0, 24.0)))
                             .on_hover_text("Keyboard Shortcuts (?)")
                             .clicked()

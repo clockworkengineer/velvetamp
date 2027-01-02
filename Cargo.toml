@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/clockworkengineer/velvetamp"
@@ -18,10 +18,12 @@ categories = ["multimedia::audio"]
 description = "A sleek, Rust-powered MPEG and audio file player"
 
 [workspace.dependencies]
-velvetamp-core = { version = "0.2.0", path = "crates/velvetamp-core" }
-velvetamp-audio = { version = "0.2.0", path = "crates/velvetamp-audio" }
+velvetamp-core = { version = "0.3.0", path = "crates/velvetamp-core" }
+velvetamp-audio = { version = "0.3.0", path = "crates/velvetamp-audio" }
 
+discord-rich-presence = "0.2"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+global-hotkey = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.22"
 rand = "0.9"
@@ -40,7 +42,7 @@ serde_json = "1"
 souvlaki = "0.8"
 thiserror = "2"
 tray-icon = "0.20"
-ureq = { version = "2", default-features = false, features = ["tls"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 
 [profile.release]
 opt-level = "s"

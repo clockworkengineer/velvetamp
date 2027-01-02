@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: ClockworkEngineer.VelvetAmp
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: ClockworkEngineer
+PublisherUrl: https://github.com/clockworkengineer
+PublisherSupportUrl: https://github.com/clockworkengineer/velvetamp/issues
+PackageName: VelvetAmp
+PackageUrl: https://github.com/clockworkengineer/velvetamp
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/clockworkengineer/velvetamp/blob/master/LICENSE-MIT
+ShortDescription: Sleek native Rust MPEG and audio player with 10-band EQ, FFT visualizer, and persistent Music Library.
+Tags:
+  - audio
+  - music-player
+  - mp3
+  - flac
+  - equalizer
+  - rust
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

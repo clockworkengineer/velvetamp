@@ -6,15 +6,26 @@ use velvetamp_core::{
 use crate::theme::ThemePalette;
 use crate::ui::card_frame;
 
+/// Actions emitted by the EQ & DSP drawer.
+#[derive(Default)]
+pub struct EqDrawerAction {
+    pub commands: Vec<PlayerCommand>,
+    /// `Some(None)` = OS default device, `Some(Some(name))` = named device.
+    pub select_device: Option<Option<String>>,
+    pub refresh_devices: bool,
+}
+
 /// Pure EQ & DSP drawer renderer taking only the narrow DSP slice it needs (ISP).
-/// Returns any `PlayerCommand`s emitted by user interaction.
 pub fn render_eq_drawer(
     ui: &mut egui::Ui,
     dsp: &DspSettings,
+    output_devices: &[String],
+    selected_device: Option<&str>,
     show_eq_drawer: &mut bool,
     p: ThemePalette,
-) -> Vec<PlayerCommand> {
-    let mut commands = Vec::new();
+) -> EqDrawerAction {
+    let mut action = EqDrawerAction::default();
+    let commands = &mut action.commands;
 
     card_frame(p, 12).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -235,7 +246,7 @@ pub fn render_eq_drawer(
             );
             let mut cf = dsp.crossfade_secs;
             ui.scope(|ui| {
-                ui.spacing_mut().slider_width = 110.0;
+                ui.spacing_mut().slider_width = 96.0;
                 if ui
                     .add(
                         Slider::new(&mut cf, 0.0..=10.0)
@@ -247,8 +258,77 @@ pub fn render_eq_drawer(
                     commands.push(PlayerCommand::SetCrossfadeSecs(cf));
                 }
             });
+
+            ui.separator();
+
+            ui.label(
+                RichText::new(format!("WIDTH ({:.0}%)", dsp.stereo_width * 100.0))
+                    .strong()
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            let mut width = dsp.stereo_width;
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 80.0;
+                if ui
+                    .add(
+                        Slider::new(&mut width, 0.0..=2.0)
+                            .step_by(0.05)
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    commands.push(PlayerCommand::SetStereoWidth(width));
+                }
+            });
+
+            let mut crossfeed = dsp.crossfeed;
+            if ui
+                .checkbox(&mut crossfeed, "🎧 Crossfeed")
+                .on_hover_text("Meier-style headphone crossfeed for natural speaker-like imaging")
+                .changed()
+            {
+                commands.push(PlayerCommand::SetCrossfeed(crossfeed));
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // Output device selector row
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("OUTPUT DEVICE")
+                    .strong()
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            let current_label = selected_device.unwrap_or("System Default");
+            ComboBox::from_id_salt("velvetamp_output_device")
+                .selected_text(current_label)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(selected_device.is_none(), "System Default")
+                        .clicked()
+                    {
+                        action.select_device = Some(None);
+                    }
+                    for dev in output_devices {
+                        let is_sel = selected_device == Some(dev.as_str());
+                        if ui.selectable_label(is_sel, dev).clicked() {
+                            action.select_device = Some(Some(dev.clone()));
+                        }
+                    }
+                });
+            if ui
+                .small_button("↻")
+                .on_hover_text("Refresh audio output devices")
+                .clicked()
+            {
+                action.refresh_devices = true;
+            }
         });
     });
 
-    commands
+    action
 }

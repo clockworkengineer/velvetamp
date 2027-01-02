@@ -175,8 +175,8 @@ fn draw_spectrum_bars(
     let gap = 3.5;
     let bar_w = ((rect.width() - gap * (bars as f32 - 1.0)) / bars as f32).max(2.0);
 
-    for i in 0..bars {
-        let val = levels.bands[i].clamp(0.0, 1.0);
+    for (i, &band) in levels.bands.iter().enumerate().take(bars) {
+        let val = band.clamp(0.0, 1.0);
         let peak = levels.peak_bands[i].clamp(0.0, 1.0);
         let h = (val * rect.height()).max(2.0);
         let x = rect.left() + i as f32 * (bar_w + gap);
@@ -210,8 +210,8 @@ fn draw_mirror_bars(
     let mid_y = rect.center().y;
     let half_h = rect.height() * 0.48;
 
-    for i in 0..bars {
-        let val = levels.bands[i].clamp(0.0, 1.0);
+    for (i, &band) in levels.bands.iter().enumerate().take(bars) {
+        let val = band.clamp(0.0, 1.0);
         let h = (val * half_h).max(2.0);
         let x = rect.left() + i as f32 * (bar_w + gap);
         let bar_rect = Rect::from_min_max(pos2(x, mid_y - h), pos2(x + bar_w, mid_y + h));

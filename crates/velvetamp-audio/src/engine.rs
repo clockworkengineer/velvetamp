@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use velvetamp_core::{
     AudioDspControl, AudioLevels, AudioMetering, AudioTransport, CoreError, CoreResult, DspSettings,
@@ -24,6 +25,7 @@ const PCM_BUFFER_SECS: f32 = 2.0;
 pub struct RodioBackend {
     _stream: Option<OutputStream>,
     stream_handle: Option<OutputStreamHandle>,
+    selected_device: Option<String>,
     sink: Option<Sink>,
     volume: f32,
     dsp: Arc<Mutex<SharedDspState>>,
@@ -45,6 +47,7 @@ impl RodioBackend {
         Self {
             _stream: stream,
             stream_handle: handle,
+            selected_device: None,
             sink: None,
             volume: 0.85,
             dsp: Arc::new(Mutex::new(SharedDspState::default())),
@@ -227,6 +230,56 @@ impl AudioTransport for RodioBackend {
 
     fn is_finished(&self) -> bool {
         self.has_loaded && self.sink.as_ref().is_none_or(Sink::empty)
+    }
+
+    fn list_output_devices(&self) -> Vec<String> {
+        let host = rodio::cpal::default_host();
+        let Ok(devices) = host.output_devices() else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = devices.filter_map(|d| d.name().ok()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn output_device(&self) -> Option<String> {
+        self.selected_device.clone()
+    }
+
+    fn set_output_device(&mut self, device_name: Option<&str>) -> CoreResult<()> {
+        let (stream, handle, chosen) = match device_name {
+            None => {
+                let (s, h) = OutputStream::try_default().map_err(|e| {
+                    CoreError::AudioBackend(format!("default audio output failed: {e}"))
+                })?;
+                (s, h, None)
+            }
+            Some(target) => {
+                let host = rodio::cpal::default_host();
+                let dev = host
+                    .output_devices()
+                    .map_err(|e| CoreError::AudioBackend(format!("device enumeration failed: {e}")))?
+                    .find(|d| d.name().ok().as_deref() == Some(target))
+                    .ok_or_else(|| {
+                        CoreError::AudioBackend(format!("audio device not found: {target}"))
+                    })?;
+                let (s, h) = OutputStream::try_from_device(&dev).map_err(|e| {
+                    CoreError::AudioBackend(format!("failed to open audio device {target}: {e}"))
+                })?;
+                (s, h, Some(target.to_string()))
+            }
+        };
+
+        if let Some(old) = self.sink.take() {
+            old.stop();
+        }
+        self._stream = Some(stream);
+        self.stream_handle = Some(handle);
+        self.selected_device = chosen;
+        self.has_loaded = false;
+        self.reset_levels();
+        Ok(())
     }
 }
 

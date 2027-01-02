@@ -2,6 +2,20 @@
 
 All notable changes to VelvetAmp are documented in this file.
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **Audio Output Device Selector**: Enumerate and hot-switch OS audio output devices (USB DACs, headphones, speakers) directly from the EQ & FX drawer with session persistence.
+- **Audiophile DSP Upgrades**: Real-time **Stereo M/S Width** (`0%–200%`), **Meier Headphone Crossfeed** (`700 Hz` low-pass cross-channel blend), and **Batch Album ReplayGain Scanner** (`📊 Scan Album RG` in Library Album view writing both `REPLAYGAIN_TRACK_GAIN` and `REPLAYGAIN_ALBUM_GAIN`).
+- **CUE Sheet Support**: Parse `.cue` album sheets (`parse_cue_str`, `load_cue_file`) to play single-file FLAC/MP3/WAV album rips as individual virtual tracks with accurate `INDEX 01` start offsets and durations.
+- **Online Cover Art Fetcher**: One-click `🖼 Fetch Cover Art` in Track Info queries MusicBrainz & Cover Art Archive and saves `cover.jpg` directly into the track folder.
+- **Global Background Hotkeys**: System-wide `Ctrl+Alt+Space`, `Ctrl+Alt+Left`, and `Ctrl+Alt+Right` shortcuts (`global-hotkey`) when minimized to tray.
+- **Discord Rich Presence & ListenBrainz Scrobbling**: Optional Discord "Now Playing" status and background ListenBrainz `playing_now` / `single` scrobbling configured in the Integrations modal (`⚙`).
+- **Package Manager Manifests**: Added WinGet (`packaging/winget/`), Homebrew Cask (`packaging/homebrew/velvetamp.rb`), and Arch AUR (`packaging/aur/PKGBUILD`) manifests.
+
+### Fixed
+- **CI & 4-Platform Release Workflow**: Fixed `iscc` `CommandInfo.Source` invocation in `packaging/windows/build-windows.ps1`, fixed Android `winit::platform::android::activity::AndroidApp` import in `crates/velvetamp/src/lib.rs`, and resolved Linux/Rust 1.101 clippy lints in `media_controls.rs` and `visualizer.rs`.
+
 ## [0.2.0] - 2027-01-02
 
 ### Added

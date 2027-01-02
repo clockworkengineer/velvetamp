@@ -15,4 +15,5 @@ velvetamp-core.workspace = true
 image.workspace = true
 lofty.workspace = true
 rodio.workspace = true
+serde.workspace = true
 ureq.workspace = true

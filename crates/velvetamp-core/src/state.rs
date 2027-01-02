@@ -140,6 +140,8 @@ pub enum PlayerCommand {
     EnqueueNext(usize),
     ClearQueue,
     PlayStream { name: String, url: String },
+    SetStereoWidth(f32),
+    SetCrossfeed(bool),
 }
 
 /// Read-only snapshot of player state for rendering a UI frame.

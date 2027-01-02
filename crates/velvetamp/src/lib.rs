@@ -2,6 +2,8 @@
 //! the desktop binary (`main.rs`) and the Android `cdylib` (`android_main`).
 
 pub mod app;
+pub mod hotkeys;
+pub mod integrations;
 pub mod media_controls;
 pub mod scanner;
 pub mod theme;
@@ -12,7 +14,7 @@ pub mod window;
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub fn android_main(app: eframe::egui_winit::winit::platform::android::activity::AndroidApp) {
+pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use std::path::PathBuf;
 
     let mut initial_paths = Vec::new();

@@ -163,6 +163,10 @@ pub struct DspSettings {
     pub crossfade_secs: f32,
     /// Enable gapless transitions when crossfade is off.
     pub gapless: bool,
+    /// Stereo M/S width (`0.0` = mono, `1.0` = natural stereo, `2.0` = expanded wide).
+    pub stereo_width: f32,
+    /// Enable Meier-style headphone crossfeed for natural speaker-like imaging on headphones.
+    pub crossfeed: bool,
 }
 
 impl Default for DspSettings {
@@ -174,6 +178,8 @@ impl Default for DspSettings {
             replaygain: ReplayGainMode::Off,
             crossfade_secs: 0.0,
             gapless: true,
+            stereo_width: 1.0,
+            crossfeed: false,
         }
     }
 }

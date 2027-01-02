@@ -16,6 +16,12 @@ impl CoverArtCache {
         self.texture.as_ref()
     }
 
+    /// Forces the current track's cover art to reload on the next frame (e.g. after online fetch).
+    pub fn invalidate(&mut self) {
+        self.cached_track_id = None;
+        self.texture = None;
+    }
+
     pub fn sync_for_track(&mut self, ctx: &egui::Context, current: Option<(TrackId, &Path)>) {
         match current {
             None => {

@@ -418,6 +418,7 @@ impl VelvetAmpApp {
             let mut add_batch: Option<(Vec<Track>, bool)> = None;
             let mut toggle_fav_path: Option<(PathBuf, bool)> = None;
             let mut delete_saved_playlist: Option<String> = None;
+            let mut scan_album_rg_paths: Option<Vec<PathBuf>> = None;
 
             let visible_len = lib_state.cache.visible_keys.len();
             let selected_count = lib_state
@@ -575,6 +576,27 @@ impl VelvetAmpApp {
                             lib_state.selected_keys.clear();
                         }
                     } else if visible_len > 0 {
+                        if matches!(nav_snapshot, LibraryNavLevel::AlbumTracks { .. })
+                            && ui
+                                .add_enabled(
+                                    self.album_rg_scan_rx.is_none(),
+                                    Button::new("📊 Scan Album RG").min_size(vec2(0.0, 22.0)),
+                                )
+                                .on_hover_text(
+                                    "Batch-scan this album's tracks and write REPLAYGAIN_TRACK_GAIN & REPLAYGAIN_ALBUM_GAIN tags",
+                                )
+                                .clicked()
+                        {
+                            let paths: Vec<PathBuf> = lib_state
+                                .cache
+                                .resolve_tracks(&lib_state.library, None)
+                                .into_iter()
+                                .map(|t| t.path)
+                                .collect();
+                            if !paths.is_empty() {
+                                scan_album_rg_paths = Some(paths);
+                            }
+                        }
                         if ui.small_button("+ Add All").clicked() {
                             add_batch = Some((
                                 lib_state.cache.resolve_tracks(&lib_state.library, None),
@@ -846,6 +868,9 @@ impl VelvetAmpApp {
             {
                 self.save_library_async();
                 self.status_toast = Some(format!("Deleted saved playlist \"{name}\"."));
+            }
+            if let Some(paths) = scan_album_rg_paths {
+                self.start_album_replaygain_scan(paths);
             }
         });
     }

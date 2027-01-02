@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: ClockworkEngineer.VelvetAmp
+PackageVersion: 0.3.0
+InstallerLocale: en-US
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+UpgradeBehavior: install
+FileExtensions:
+  - mp3
+  - mp2
+  - flac
+  - wav
+  - ogg
+  - m4a
+  - aac
+  - m3u
+  - m3u8
+  - cue
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    InstallerUrl: https://github.com/clockworkengineer/velvetamp/releases/download/v0.3.0/VelvetAmp-0.3.0-windows-x86_64-inno-setup.exe
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: installer
+ManifestVersion: 1.6.0

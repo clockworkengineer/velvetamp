@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod controller;
+pub mod cue;
 pub mod dsp;
 pub mod error;
 pub mod library;
@@ -21,6 +22,7 @@ pub use backend::{
     AudioBackend, AudioDspControl, AudioMetering, AudioTransport, MetadataReader,
 };
 pub use controller::PlayerController;
+pub use cue::{CueSheet, CueTrack, is_cue_path, load_cue_file, parse_cue_str};
 pub use dsp::{
     DspSettings, EQ_BAND_FREQS, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EqPreset, EqualizerSettings,
     ReplayGainMode,
@@ -617,5 +619,44 @@ mod tests {
 
         ctrl.execute(PlayerCommand::Stop).unwrap();
         assert_eq!(ctrl.snapshot().active_stream_name, None);
+    }
+
+    #[test]
+    fn cue_sheet_parser_extracts_tracks_and_durations() {
+        let cue = r#"
+REM GENRE Jazz
+REM DATE 1959
+PERFORMER "Miles Davis"
+TITLE "Kind of Blue"
+FILE "kind_of_blue.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "So What"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Freddie Freeloader"
+    INDEX 01 09:22:37
+"#;
+        let sheet = parse_cue_str(cue, Some(Path::new("albums")));
+        assert_eq!(sheet.album_title.as_deref(), Some("Kind of Blue"));
+        assert_eq!(sheet.album_performer.as_deref(), Some("Miles Davis"));
+        assert_eq!(sheet.year, Some(1959));
+        assert_eq!(sheet.tracks.len(), 2);
+
+        let tracks = sheet.into_tracks();
+        assert_eq!(tracks[0].display_title(), "So What");
+        assert_eq!(tracks[0].metadata.cue_start_ms, Some(0));
+        assert!(tracks[0].metadata.duration.unwrap().as_secs() == 9 * 60 + 22);
+        assert_eq!(tracks[1].display_title(), "Freddie Freeloader");
+        assert!(tracks[1].metadata.cue_start_ms.unwrap() > 562_000);
+        assert!(tracks[0].path.ends_with("kind_of_blue.flac"));
+    }
+
+    #[test]
+    fn controller_propagates_stereo_width_and_crossfeed() {
+        let mut ctrl = PlayerController::new(MockBackend::default());
+        ctrl.execute(PlayerCommand::SetStereoWidth(1.6)).unwrap();
+        ctrl.execute(PlayerCommand::SetCrossfeed(true)).unwrap();
+        assert!((ctrl.backend().dsp.stereo_width - 1.6).abs() < f32::EPSILON);
+        assert!(ctrl.backend().dsp.crossfeed);
     }
 }

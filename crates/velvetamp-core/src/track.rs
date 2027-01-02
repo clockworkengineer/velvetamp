@@ -115,6 +115,7 @@ pub struct TrackMetadata {
     pub has_cover_art: bool,
     pub replaygain_track_db: Option<f32>,
     pub replaygain_album_db: Option<f32>,
+    pub cue_start_ms: Option<u64>,
 }
 
 /// Editable subset of track tag metadata written back to audio files via the Tag Editor.

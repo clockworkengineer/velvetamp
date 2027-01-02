@@ -18,18 +18,20 @@ impl OsMediaControls {
     pub fn new(cc: Option<&eframe::CreationContext<'_>>) -> Self {
         use std::ffi::c_void;
 
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 
         let (tx, rx) = mpsc::channel();
 
         #[cfg(target_os = "windows")]
-        let hwnd: Option<*mut c_void> = cc.and_then(|c| {
-            c.window_handle().ok().and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(win) => Some(win.hwnd.get() as *mut c_void),
-                _ => None,
+        let hwnd: Option<*mut c_void> = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.and_then(|c| {
+                c.window_handle().ok().and_then(|h| match h.as_raw() {
+                    RawWindowHandle::Win32(win) => Some(win.hwnd.get() as *mut c_void),
+                    _ => None,
+                })
             })
-        });
+        };
         #[cfg(not(target_os = "windows"))]
         let hwnd: Option<*mut c_void> = {
             let _ = cc;

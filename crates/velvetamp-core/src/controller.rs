@@ -300,6 +300,16 @@ impl<B: AudioBackend> PlayerController<B> {
                 self.backend.set_dsp(self.dsp);
                 Ok(())
             }
+            PlayerCommand::SetStereoWidth(width) => {
+                self.dsp.stereo_width = width.clamp(0.0, 2.0);
+                self.backend.set_dsp(self.dsp);
+                Ok(())
+            }
+            PlayerCommand::SetCrossfeed(enabled) => {
+                self.dsp.crossfeed = enabled;
+                self.backend.set_dsp(self.dsp);
+                Ok(())
+            }
             PlayerCommand::CycleAbLoop => {
                 if self.loaded_index.is_some() {
                     let pos = self.backend.position();
@@ -433,12 +443,13 @@ impl<B: AudioBackend> PlayerController<B> {
     }
 
     fn load_and_play(&mut self, index: usize) -> CoreResult<()> {
-        let (path, rg_track, rg_album) = {
+        let (path, rg_track, rg_album, cue_start_ms) = {
             let track = self.playlist.select(index)?;
             (
                 track.path.clone(),
                 track.metadata.replaygain_track_db,
                 track.metadata.replaygain_album_db,
+                track.metadata.cue_start_ms,
             )
         };
         let decoded_duration = self.backend.load(&path)?;
@@ -447,6 +458,11 @@ impl<B: AudioBackend> PlayerController<B> {
             && track.metadata.duration.is_none()
         {
             track.metadata.duration = Some(dur);
+        }
+        if let Some(start_ms) = cue_start_ms
+            && start_ms > 0
+        {
+            let _ = self.backend.seek(Duration::from_millis(start_ms));
         }
         self.ab_loop.clear();
         self.apply_effective_volume();

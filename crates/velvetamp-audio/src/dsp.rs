@@ -114,6 +114,13 @@ pub struct DspSource<S> {
     eq_active: bool,
     balance_active: bool,
     replaygain_active: bool,
+    width_active: bool,
+    crossfeed_active: bool,
+    stereo_width: f32,
+    cf_alpha: f32,
+    cf_lp_l: f32,
+    cf_lp_r: f32,
+    pending_right: Option<f32>,
     fade_in_total: usize,
     fade_in_pos: usize,
     channels: usize,
@@ -166,6 +173,13 @@ where
             eq_active: false,
             balance_active: false,
             replaygain_active: false,
+            width_active: false,
+            crossfeed_active: false,
+            stereo_width: 1.0,
+            cf_alpha: 1.0 - (-2.0 * PI * 700.0 / sample_rate).exp(),
+            cf_lp_l: 0.0,
+            cf_lp_r: 0.0,
+            pending_right: None,
             fade_in_total,
             fade_in_pos: 0,
             channels,
@@ -244,6 +258,37 @@ where
         self.balance_active = self.channels >= 2 && bal.abs() > 0.001;
         self.left_gain = if bal > 0.0 { 1.0 - bal } else { 1.0 };
         self.right_gain = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+
+        // Stereo M/S width & Meier headphone crossfeed (stereo streams only).
+        self.stereo_width = self.settings.stereo_width.clamp(0.0, 2.0);
+        self.width_active = self.channels == 2 && (self.stereo_width - 1.0).abs() > 0.01;
+        self.crossfeed_active = self.channels == 2 && self.settings.crossfeed;
+    }
+
+    #[inline]
+    fn process_single_channel(&mut self, mut sample: f32, ch: usize, fading_in: bool) -> f32 {
+        if self.replaygain_active {
+            sample *= self.replaygain_linear;
+        }
+        if self.eq_active {
+            sample *= self.preamp_linear;
+            for band in &mut self.bands {
+                sample = band.process(sample, ch);
+            }
+        }
+        if self.balance_active {
+            if ch == 0 {
+                sample *= self.left_gain;
+            } else if ch == 1 {
+                sample *= self.right_gain;
+            }
+        }
+        if fading_in {
+            let ramp = self.fade_in_pos as f32 / self.fade_in_total as f32;
+            self.fade_in_pos += 1;
+            sample *= ramp;
+        }
+        soft_limit(sample)
     }
 }
 
@@ -264,7 +309,11 @@ where
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut sample = self.inner.next()?;
+        if let Some(r) = self.pending_right.take() {
+            return Some(r);
+        }
+
+        let sample = self.inner.next()?;
 
         if self.poll_countdown == 0 {
             self.poll_shared_settings();
@@ -274,39 +323,43 @@ where
         }
 
         let ch = self.channel_cursor;
+        let fading_in = self.fade_in_pos < self.fade_in_total;
+
+        // Stereo frame path when M/S width or Meier headphone crossfeed is active.
+        if ch == 0 && (self.width_active || self.crossfeed_active) {
+            let right_raw = self.inner.next().unwrap_or(0.0);
+            let mut l = self.process_single_channel(sample, 0, fading_in);
+            let fading_r = self.fade_in_pos < self.fade_in_total;
+            let mut r = self.process_single_channel(right_raw, 1, fading_r);
+
+            if self.width_active {
+                let mid = 0.5 * (l + r);
+                let side = 0.5 * (l - r) * self.stereo_width;
+                l = mid + side;
+                r = mid - side;
+            }
+
+            if self.crossfeed_active {
+                // 700 Hz 1-pole low-pass cross-channel blend (~-9 dB) for natural headphone imaging.
+                self.cf_lp_l += self.cf_alpha * (l - self.cf_lp_l);
+                self.cf_lp_r += self.cf_alpha * (r - self.cf_lp_r);
+                let new_l = l * 0.86 + self.cf_lp_r * 0.28;
+                let new_r = r * 0.86 + self.cf_lp_l * 0.28;
+                l = new_l;
+                r = new_r;
+            }
+
+            self.pending_right = Some(soft_limit(r));
+            return Some(soft_limit(l));
+        }
+
         self.channel_cursor = (self.channel_cursor + 1) % self.channels;
 
-        let fading_in = self.fade_in_pos < self.fade_in_total;
         if !self.eq_active && !self.balance_active && !self.replaygain_active && !fading_in {
             return Some(sample);
         }
 
-        if self.replaygain_active {
-            sample *= self.replaygain_linear;
-        }
-
-        if self.eq_active {
-            sample *= self.preamp_linear;
-            for band in &mut self.bands {
-                sample = band.process(sample, ch);
-            }
-        }
-
-        if self.balance_active {
-            if ch == 0 {
-                sample *= self.left_gain;
-            } else if ch == 1 {
-                sample *= self.right_gain;
-            }
-        }
-
-        if fading_in {
-            let ramp = self.fade_in_pos as f32 / self.fade_in_total as f32;
-            self.fade_in_pos += 1;
-            sample *= ramp;
-        }
-
-        Some(soft_limit(sample))
+        Some(self.process_single_channel(sample, ch, fading_in))
     }
 }
 
@@ -334,6 +387,9 @@ where
         for band in &mut self.bands {
             band.reset_state();
         }
+        self.cf_lp_l = 0.0;
+        self.cf_lp_r = 0.0;
+        self.pending_right = None;
         self.channel_cursor = 0;
         self.inner.try_seek(pos)
     }

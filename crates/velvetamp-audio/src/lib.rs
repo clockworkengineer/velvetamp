@@ -2,6 +2,7 @@
 //! UI-offloaded FFT metering, and tag/cover-art extraction for VelvetAmp.
 
 pub mod buffer;
+pub mod cover_fetch;
 pub mod dsp;
 pub mod engine;
 pub mod metadata;
@@ -10,6 +11,7 @@ pub mod replaygain;
 pub mod waveform;
 
 pub use buffer::BufferedSource;
+pub use cover_fetch::fetch_cover_art_online;
 pub use dsp::{DspSource, SharedDspState};
 pub use engine::RodioBackend;
 pub use metadata::{
@@ -17,7 +19,10 @@ pub use metadata::{
     write_track_tags,
 };
 pub use meter::{MeterAnalyzer, MeteringSource, RawMeterTap};
-pub use replaygain::{compute_track_replaygain_db, scan_and_write_replaygain, write_replaygain_tag};
+pub use replaygain::{
+    compute_track_replaygain_db, scan_and_write_album_replaygain, scan_and_write_replaygain,
+    write_replaygain_tag, write_replaygain_tags,
+};
 pub use waveform::compute_waveform_peaks;
 
 #[cfg(test)]
@@ -223,5 +228,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn dsp_stereo_width_mono_and_crossfeed_process_frames() {
+        // Mono width (0.0) should keep L == R on stereo frames.
+        let mono_settings = DspSettings {
+            stereo_width: 0.0,
+            balance: -0.5, // create L/R difference before width collapse
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(SharedDspState {
+            settings: mono_settings,
+            version: 1,
+            ..Default::default()
+        }));
+        let out: Vec<f32> = DspSource::new(SineSource::new(440.0, 44_100, 128), state).collect();
+        assert_eq!(out.len(), 256);
+        for pair in out.as_chunks::<2>().0 {
+            assert!(
+                (pair[0] - pair[1]).abs() < 1e-5,
+                "expected mono collapse L==R, got L={} R={}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Crossfeed should produce finite non-zero stereo output.
+        let cf_settings = DspSettings {
+            crossfeed: true,
+            ..Default::default()
+        };
+        let cf_state = Arc::new(Mutex::new(SharedDspState {
+            settings: cf_settings,
+            version: 1,
+            ..Default::default()
+        }));
+        let cf_out: Vec<f32> =
+            DspSource::new(SineSource::new(300.0, 44_100, 256), cf_state).collect();
+        assert_eq!(cf_out.len(), 512);
+        assert!(cf_out.iter().all(|s| s.is_finite()));
+        assert!(cf_out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max) > 0.1);
     }
 }

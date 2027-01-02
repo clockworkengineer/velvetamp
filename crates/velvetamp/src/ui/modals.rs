@@ -9,6 +9,7 @@ use crate::ui::info_row;
 pub struct TrackInspectorAction {
     pub saved_edit: Option<TrackTagEdit>,
     pub scan_replaygain: bool,
+    pub fetch_cover_art: bool,
 }
 
 /// Track Info Inspector & Inline Tag Editor modal (ISP).
@@ -18,6 +19,7 @@ pub fn render_track_inspector_modal(
     is_open: &mut bool,
     editing_tags: &mut Option<TrackTagEdit>,
     scanning_rg: bool,
+    fetching_cover: bool,
     p: ThemePalette,
 ) -> TrackInspectorAction {
     let Some(track) = track else {
@@ -151,6 +153,20 @@ pub fn render_track_inspector_modal(
                         .clicked()
                     {
                         action.scan_replaygain = true;
+                    }
+                    let cover_label = if fetching_cover {
+                        "⏳ Fetching Art..."
+                    } else {
+                        "🖼 Fetch Cover Art"
+                    };
+                    if ui
+                        .add_enabled(!fetching_cover, Button::new(cover_label))
+                        .on_hover_text(
+                            "Download album cover art from MusicBrainz / Cover Art Archive into the track folder as cover.jpg",
+                        )
+                        .clicked()
+                    {
+                        action.fetch_cover_art = true;
                     }
                 });
             }
@@ -301,4 +317,74 @@ pub fn render_about_modal(ctx: &egui::Context, is_open: &mut bool, p: ThemePalet
     if close_clicked {
         *is_open = false;
     }
+}
+
+/// Integrations & Global Hotkeys settings modal (ISP).
+pub fn render_integrations_modal(
+    ctx: &egui::Context,
+    is_open: &mut bool,
+    global_hotkeys: &mut bool,
+    discord_rpc: &mut bool,
+    listenbrainz_token: &mut String,
+    p: ThemePalette,
+) {
+    if !*is_open {
+        return;
+    }
+    egui::Window::new("Integrations & Global Hotkeys")
+        .open(is_open)
+        .resizable(false)
+        .collapsible(false)
+        .default_width(380.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("GLOBAL BACKGROUND HOTKEYS")
+                    .strong()
+                    .size(11.0)
+                    .color(p.accent_secondary),
+            );
+            ui.checkbox(
+                global_hotkeys,
+                "Enable Global Hotkeys (Ctrl+Alt+Space / Left / Right)",
+            );
+            ui.label(
+                RichText::new("Control Play/Pause, Previous, and Next even when minimized to tray.")
+                    .size(11.0)
+                    .color(p.text_muted),
+            );
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.label(
+                RichText::new("DISCORD RICH PRESENCE")
+                    .strong()
+                    .size(11.0)
+                    .color(p.accent_secondary),
+            );
+            ui.checkbox(discord_rpc, "Show Now Playing status in Discord");
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.label(
+                RichText::new("LISTENBRAINZ SCROBBLING")
+                    .strong()
+                    .size(11.0)
+                    .color(p.accent_secondary),
+            );
+            ui.label(
+                RichText::new("Paste your ListenBrainz User Token (leave blank to disable):")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+            ui.add(
+                TextEdit::singleline(listenbrainz_token)
+                    .password(true)
+                    .hint_text("ListenBrainz user token...")
+                    .desired_width(340.0),
+            );
+        });
 }

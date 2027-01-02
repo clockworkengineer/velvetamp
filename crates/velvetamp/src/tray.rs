@@ -90,9 +90,9 @@ impl OsTray {
     }
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {
-        let mut actions = Vec::new();
         #[cfg(not(target_os = "android"))]
         {
+            let mut actions = Vec::new();
             while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                 if self.id_play_pause.as_ref() == Some(&ev.id) {
                     actions.push(TrayAction::TogglePlayPause);
@@ -106,8 +106,12 @@ impl OsTray {
                     actions.push(TrayAction::Quit);
                 }
             }
+            actions
         }
-        actions
+        #[cfg(target_os = "android")]
+        {
+            Vec::new()
+        }
     }
 }
 

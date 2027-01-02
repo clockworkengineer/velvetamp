@@ -11,14 +11,20 @@ use eframe::egui::{
     ViewportCommand, vec2,
 };
 use velvetamp_audio::{
-    LoftyMetadataReader, RodioBackend, scan_and_write_replaygain, write_track_tags,
+    LoftyMetadataReader, RodioBackend, fetch_cover_art_online, scan_and_write_album_replaygain,
+    scan_and_write_replaygain, write_track_tags,
 };
+#[cfg(not(target_os = "android"))]
+use velvetamp_core::SUPPORTED_EXTENSIONS;
 use velvetamp_core::{
-    AudioDspControl, CoreResult, JsonFileRepository, MetadataReader, MusicLibrary, PlaybackState,
-    PlayerCommand, PlayerController, Repository, SUPPORTED_EXTENSIONS, SessionState, Track,
-    TrackId, TrackTagEdit, is_m3u_path, is_supported_audio_path, load_m3u_file, save_m3u_file,
+    AudioDspControl, AudioTransport, CoreResult, JsonFileRepository, MetadataReader, MusicLibrary,
+    PlaybackState, PlayerCommand, PlayerController, Repository, SessionState, Track, TrackId,
+    TrackTagEdit, is_cue_path, is_m3u_path, is_supported_audio_path, load_cue_file, load_m3u_file,
+    save_m3u_file,
 };
 
+use crate::hotkeys::GlobalHotkeys;
+use crate::integrations::IntegrationsManager;
 use crate::media_controls::OsMediaControls;
 use crate::scanner::{ActiveScan, BackgroundLibrarySaver, ScanEvent, spawn_folder_scan};
 use crate::theme::{ThemeId, apply_theme};
@@ -28,13 +34,16 @@ use crate::ui::eq::render_eq_drawer;
 use crate::ui::library::{LibraryNavLevel, LibraryUiState};
 use crate::ui::lyrics::{LyricsCache, render_lyrics_panel};
 use crate::ui::modals::{
-    render_about_modal, render_shortcuts_modal, render_track_inspector_modal,
+    render_about_modal, render_integrations_modal, render_shortcuts_modal,
+    render_track_inspector_modal,
 };
 use crate::ui::playlist::PlaylistFilterCache;
 use crate::ui::waveform::WaveformCache;
 use crate::ui::{banner_frame, toggle_fill};
 use crate::visualizer::VisualizerMode;
 use crate::window::WindowManager;
+
+type AlbumRgScanResult = CoreResult<(f32, Vec<(PathBuf, f32)>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MainTab {
@@ -70,8 +79,13 @@ pub struct VelvetAmpApp {
     pub(crate) waveform_cache: WaveformCache,
     media_controls: OsMediaControls,
     tray: OsTray,
+    global_hotkeys: GlobalHotkeys,
+    integrations: IntegrationsManager,
+    output_devices: Vec<String>,
     window_visible: bool,
     rg_scan_rx: Option<Receiver<(PathBuf, CoreResult<f32>)>>,
+    pub(crate) album_rg_scan_rx: Option<Receiver<AlbumRgScanResult>>,
+    cover_fetch_rx: Option<Receiver<CoreResult<PathBuf>>>,
     pub(crate) playlist_cache: PlaylistFilterCache,
     pub(crate) active_tab: MainTab,
     pub(crate) active_scan: Option<ActiveScan>,
@@ -91,6 +105,7 @@ pub struct VelvetAmpApp {
     pub(crate) show_remaining_time: bool,
     pub(crate) show_shortcuts_modal: bool,
     pub(crate) show_about_modal: bool,
+    pub(crate) show_integrations_modal: bool,
     pub(crate) inspector_track_idx: Option<usize>,
     pub(crate) editing_tags: Option<TrackTagEdit>,
     pub(crate) status_toast: Option<String>,
@@ -133,6 +148,10 @@ impl VelvetAmpApp {
             let _ = controller.execute(PlayerCommand::ToggleShuffle);
         }
         let _ = controller.execute(PlayerCommand::SetDsp(session.dsp));
+        if let Some(dev) = session.output_device.as_deref() {
+            let _ = controller.backend_mut().set_output_device(Some(dev));
+        }
+        let output_devices = controller.backend().list_output_devices();
 
         let theme_id = ThemeId::from_id_str(&session.theme_id);
         let visualizer_mode = VisualizerMode::from_id_str(&session.visualizer_mode);
@@ -152,8 +171,16 @@ impl VelvetAmpApp {
             waveform_cache: WaveformCache::default(),
             media_controls: OsMediaControls::new(cc),
             tray: OsTray::new(),
+            global_hotkeys: GlobalHotkeys::new(session.global_hotkeys),
+            integrations: IntegrationsManager::new(
+                session.discord_rpc,
+                session.listenbrainz_token,
+            ),
+            output_devices,
             window_visible: true,
             rg_scan_rx: None,
+            album_rg_scan_rx: None,
+            cover_fetch_rx: None,
             playlist_cache: PlaylistFilterCache::default(),
             active_tab,
             active_scan: None,
@@ -173,6 +200,7 @@ impl VelvetAmpApp {
             show_remaining_time: session.show_remaining_time,
             show_shortcuts_modal: false,
             show_about_modal: false,
+            show_integrations_modal: false,
             inspector_track_idx: None,
             editing_tags: None,
             status_toast: None,
@@ -260,8 +288,26 @@ impl VelvetAmpApp {
                 .map(|t| t.path.clone())
                 .collect(),
             current_index: self.controller.playlist().current_index(),
+            output_device: self.controller.backend().output_device(),
+            global_hotkeys: self.global_hotkeys.is_enabled(),
+            discord_rpc: self.integrations.discord_enabled,
+            listenbrainz_token: self.integrations.listenbrainz_token.clone(),
         };
         let _ = session.save_to_path(&path);
+    }
+
+    pub(crate) fn start_album_replaygain_scan(&mut self, paths: Vec<PathBuf>) {
+        if self.album_rg_scan_rx.is_some() || paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        self.status_toast = Some(format!("Scanning album ReplayGain ({count} tracks)..."));
+        let (tx, rx) = mpsc::channel();
+        self.album_rg_scan_rx = Some(rx);
+        thread::spawn(move || {
+            let res = scan_and_write_album_replaygain(&paths);
+            let _ = tx.send(res);
+        });
     }
 
     fn ingest_paths(&mut self, paths: &[PathBuf], autoplay_if_idle: bool) {
@@ -273,6 +319,10 @@ impl VelvetAmpApp {
             if path.is_dir() {
                 self.library_ui.library.add_watched_folder(path.clone());
                 folders_to_scan.push(path.clone());
+            } else if path.is_file() && is_cue_path(path) {
+                if let Ok(sheet) = load_cue_file(path) {
+                    loaded_tracks.extend(sheet.into_tracks());
+                }
             } else if path.is_file() && is_m3u_path(path) {
                 if let Ok(entries) = load_m3u_file(path) {
                     for entry in entries {
@@ -481,6 +531,7 @@ impl VelvetAmpApp {
         let mut exts: Vec<&str> = SUPPORTED_EXTENSIONS.to_vec();
         exts.push("m3u");
         exts.push("m3u8");
+        exts.push("cue");
         if let Some(files) = rfd::FileDialog::new()
             .set_title("Add Audio Files or Playlists to VelvetAmp")
             .add_filter("Audio & Playlists", &exts)
@@ -688,6 +739,9 @@ impl eframe::App for VelvetAmpApp {
         for cmd in self.media_controls.poll_commands() {
             let _ = self.controller.execute(cmd);
         }
+        for cmd in self.global_hotkeys.poll_commands() {
+            let _ = self.controller.execute(cmd);
+        }
         for action in self.tray.poll_actions() {
             match action {
                 TrayAction::TogglePlayPause => {
@@ -749,6 +803,52 @@ impl eframe::App for VelvetAmpApp {
                 }
             }
         }
+        if let Some(rx) = &self.album_rg_scan_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.album_rg_scan_rx = None;
+            match result {
+                Ok((album_db, per_track)) => {
+                    let count = per_track.len();
+                    for (path, track_db) in per_track {
+                        for i in 0..self.controller.playlist().len() {
+                            if let Some(t) = self.controller.playlist_mut().get_mut(i)
+                                && t.path == path
+                            {
+                                t.metadata.replaygain_track_db = Some(track_db);
+                                t.metadata.replaygain_album_db = Some(album_db);
+                                let cloned = t.clone();
+                                self.library_ui.library.upsert_track(&cloned);
+                            }
+                        }
+                    }
+                    self.save_library_async();
+                    self.status_toast = Some(format!(
+                        "Album ReplayGain saved for {count} track(s): {album_db:+.2} dB"
+                    ));
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("Album ReplayGain scan failed: {e}"));
+                }
+            }
+        }
+        if let Some(rx) = &self.cover_fetch_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.cover_fetch_rx = None;
+            match result {
+                Ok(saved_path) => {
+                    self.cover_cache.invalidate();
+                    self.status_toast = Some(format!(
+                        "Saved album cover art to {}",
+                        saved_path.display()
+                    ));
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("Cover art lookup failed: {e}"));
+                }
+            }
+        }
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
@@ -766,6 +866,12 @@ impl eframe::App for VelvetAmpApp {
             .update_title(ctx, self.controller.playlist().current_track(), snap.state);
         self.media_controls.sync(
             self.controller.playlist().current_track(),
+            snap.state,
+            snap.position,
+        );
+        self.integrations.sync(
+            self.controller.playlist().current_track(),
+            snap.active_stream_name.as_deref(),
             snap.state,
             snap.position,
         );
@@ -820,6 +926,8 @@ impl eframe::App for VelvetAmpApp {
             || snap.sleep_remaining.is_some()
             || self.active_scan.is_some()
             || self.rg_scan_rx.is_some()
+            || self.album_rg_scan_rx.is_some()
+            || self.cover_fetch_rx.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
@@ -924,9 +1032,49 @@ impl eframe::App for VelvetAmpApp {
 
                 if self.show_eq_drawer {
                     ui.add_space(10.0);
-                    let cmds = render_eq_drawer(ui, &snap.dsp, &mut self.show_eq_drawer, palette);
-                    for cmd in cmds {
+                    let current_dev = self.controller.backend().output_device();
+                    let eq_action = render_eq_drawer(
+                        ui,
+                        &snap.dsp,
+                        &self.output_devices,
+                        current_dev.as_deref(),
+                        &mut self.show_eq_drawer,
+                        palette,
+                    );
+                    for cmd in eq_action.commands {
                         let _ = self.controller.execute(cmd);
+                    }
+                    if eq_action.refresh_devices {
+                        self.output_devices = self.controller.backend().list_output_devices();
+                    }
+                    if let Some(target_dev) = eq_action.select_device {
+                        let was_playing = snap.state == PlaybackState::Playing;
+                        let resume_pos = snap.position;
+                        let cur_idx = snap.current_index;
+                        match self
+                            .controller
+                            .backend_mut()
+                            .set_output_device(target_dev.as_deref())
+                        {
+                            Ok(()) => {
+                                let label = target_dev
+                                    .clone()
+                                    .unwrap_or_else(|| "System Default".to_string());
+                                self.status_toast =
+                                    Some(format!("Switched audio output to: {label}"));
+                                if was_playing && let Some(idx) = cur_idx {
+                                    let _ = self
+                                        .controller
+                                        .execute(PlayerCommand::PlayIndex(idx));
+                                    let _ = self
+                                        .controller
+                                        .execute(PlayerCommand::Seek(resume_pos));
+                                }
+                            }
+                            Err(e) => {
+                                self.status_toast = Some(format!("Output switch failed: {e}"));
+                            }
+                        }
                     }
                 }
 
@@ -995,6 +1143,7 @@ impl eframe::App for VelvetAmpApp {
                 &mut open,
                 &mut self.editing_tags,
                 self.rg_scan_rx.is_some(),
+                self.cover_fetch_rx.is_some(),
                 palette,
             );
             if let Some(edit) = action.saved_edit
@@ -1025,6 +1174,21 @@ impl eframe::App for VelvetAmpApp {
                     let _ = tx.send((path, res));
                 });
             }
+            if action.fetch_cover_art
+                && self.cover_fetch_rx.is_none()
+                && let Some(t) = self.controller.playlist().get(idx)
+                && let Some(parent) = t.path.parent()
+            {
+                let artist = t.display_artist().to_string();
+                let album = t.display_album().to_string();
+                let dest_dir = parent.to_path_buf();
+                let (tx, rx) = mpsc::channel();
+                self.cover_fetch_rx = Some(rx);
+                thread::spawn(move || {
+                    let res = fetch_cover_art_online(&artist, &album, &dest_dir);
+                    let _ = tx.send(res);
+                });
+            }
             if !open {
                 self.inspector_track_idx = None;
                 self.editing_tags = None;
@@ -1032,6 +1196,20 @@ impl eframe::App for VelvetAmpApp {
         }
         render_shortcuts_modal(ctx, &mut self.show_shortcuts_modal, palette);
         render_about_modal(ctx, &mut self.show_about_modal, palette);
+        {
+            let mut hk_enabled = self.global_hotkeys.is_enabled();
+            let mut discord_enabled = self.integrations.discord_enabled;
+            render_integrations_modal(
+                ctx,
+                &mut self.show_integrations_modal,
+                &mut hk_enabled,
+                &mut discord_enabled,
+                &mut self.integrations.listenbrainz_token,
+                palette,
+            );
+            self.global_hotkeys.set_enabled(hk_enabled);
+            self.integrations.set_discord_enabled(discord_enabled);
+        }
 
         self.window.sync_viewport_mode(ctx, self.show_eq_drawer);
     }

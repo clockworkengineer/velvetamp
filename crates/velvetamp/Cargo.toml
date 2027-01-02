@@ -28,8 +28,11 @@ velvetamp-audio.workspace = true
 eframe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+discord-rich-presence.workspace = true
+global-hotkey.workspace = true
 image.workspace = true
 raw-window-handle.workspace = true
 rfd.workspace = true
@@ -38,6 +41,7 @@ tray-icon.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.31", features = ["android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 
 [package.metadata.android]
 package = "io.velvetamp.player"

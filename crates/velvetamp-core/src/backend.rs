@@ -39,6 +39,21 @@ pub trait AudioTransport {
 
     /// Returns `true` when the currently loaded track has reached its end.
     fn is_finished(&self) -> bool;
+
+    /// Lists available OS audio output device names.
+    fn list_output_devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Returns the currently selected output device name (`None` = OS default).
+    fn output_device(&self) -> Option<String> {
+        None
+    }
+
+    /// Switches audio output to the named device (`None` = OS default).
+    fn set_output_device(&mut self, _device: Option<&str>) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Segregated DSP control contract (10-band EQ, preamp, balance, playback speed, ReplayGain).

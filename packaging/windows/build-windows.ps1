@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.3.0",
     [switch]$SkipCargoBuild
 )
 
@@ -112,13 +112,16 @@ static class SetupStub {
 }
 
 # 3. Inno Setup installer (if iscc is installed, e.g. in GitHub Actions or local Inno Setup)
-$Iscc = Get-Command iscc -ErrorAction SilentlyContinue
-if (-not $Iscc -and (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
-    $Iscc = Get-Item "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+$IsccPath = $null
+$IsccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+if ($IsccCmd) {
+    $IsccPath = $IsccCmd.Source
+} elseif (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") {
+    $IsccPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 }
-if ($Iscc) {
+if ($IsccPath) {
     Write-Host "[Windows] Building Inno Setup installer..." -ForegroundColor Cyan
-    & $Iscc.FullName (Join-Path $PSScriptRoot "velvetamp.iss")
+    & $IsccPath (Join-Path $PSScriptRoot "velvetamp.iss")
 }
 
 Remove-Item -Recurse -Force $StageDir

@@ -1,0 +1,35 @@
+# Maintainer: ClockworkEngineer <https://github.com/clockworkengineer/velvetamp>
+pkgname=velvetamp
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Sleek native Rust MPEG and audio player with 10-band EQ, FFT visualizer, and persistent Music Library"
+arch=('x86_64' 'aarch64')
+url="https://github.com/clockworkengineer/velvetamp"
+license=('MIT' 'Apache-2.0')
+depends=('alsa-lib' 'gtk3' 'libxkbcommon' 'libglvnd' 'dbus' 'libayatana-appindicator' 'xdotool')
+makedepends=('cargo')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/clockworkengineer/velvetamp/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p velvetamp --bin velvetamp
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/release/velvetamp" "$pkgdir/usr/bin/velvetamp"
+  install -Dm644 "packaging/linux/velvetamp.desktop" "$pkgdir/usr/share/applications/velvetamp.desktop"
+  install -Dm644 "packaging/linux/io.velvetamp.VelvetAmp.metainfo.xml" "$pkgdir/usr/share/metainfo/io.velvetamp.VelvetAmp.metainfo.xml"
+  install -Dm644 "assets/velvetamp.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/velvetamp.png"
+  install -Dm644 "LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 "LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}
