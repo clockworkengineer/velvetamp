@@ -119,11 +119,34 @@ impl Default for OsTray {
 
 #[cfg(not(target_os = "android"))]
 fn load_embedded_tray_icon() -> Option<tray_icon::Icon> {
-    const ICON_PNG: &[u8] = include_bytes!("../../../assets/velvetamp.png");
-    let img = image::load_from_memory(ICON_PNG)
-        .ok()?
-        .resize_exact(32, 32, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()
+    // Procedurally render a crisp 32x32 VelvetAmp vinyl disc icon in RGBA.
+    const SIZE: usize = 32;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let r = (dx * dx + dy * dy).sqrt();
+            let px = if r > 15.0 {
+                [0, 0, 0, 0]
+            } else if r > 13.5 {
+                // Outer velvet rim
+                [214, 52, 92, 255]
+            } else if r > 6.5 {
+                // Dark vinyl grooves
+                let groove = if ((r as i32) % 2) == 0 { 26 } else { 38 };
+                [groove, 20, 34, 255]
+            } else if r > 2.2 {
+                // Crimson center label
+                [224, 58, 98, 255]
+            } else {
+                // Gold spindle hole
+                [248, 206, 108, 255]
+            };
+            let idx = (y * SIZE + x) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).ok()
 }
